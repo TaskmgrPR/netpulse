@@ -55,7 +55,7 @@ impl AppState {
                 etw_active: true,
                 ip_helper_active: true,
                 lan_scanner_active: true,
-                geoip_loaded: true,
+                geoip_loaded: crate::collectors::geoip::has_mmdb_loaded(),
                 firewall_ready: elevated,
                 message: Some("Motor nativo inicializado.".to_string()),
             }),

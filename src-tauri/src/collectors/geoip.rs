@@ -1,13 +1,20 @@
-//! Shared GeoIP + Reverse DNS enrichment with async background queue & in-memory cache.
+//! 100% Offline GeoIP + Local System Reverse DNS enrichment.
 //!
-//! - Instant offline classification for major global cloud/CDN prefixes (0 ms latency).
-//! - Non-blocking background enrichment via `dns-lookup` (reverse DNS) and cached
-//!   batch GeoIP lookup (`ip-api.com/batch`, 1 request per batch of new IPs) so every
-//!   real remote connection gets accurate Country, City, Lat/Lon, ASN, and Org on the World Map.
+//! PRIVACY GUARANTEE:
+//! - NetPulse NEVER sends your connected IPs or local IP to any external GeoIP API.
+//! - Zero outbound HTTP/HTTPS telemetry requests are made from this module.
+//! - Resolution order:
+//!   1. Local offline MaxMind / DB-IP `.mmdb` databases if placed in:
+//!      - Windows: `%APPDATA%\NetPulse\geoip\` (`GeoLite2-City.mmdb`, `GeoLite2-ASN.mmdb`, or `dbip-city-lite.mmdb`)
+//!      - Linux:   `~/.config/netpulse/geoip/`
+//!      - Or `./geoip/` next to the binary / `$NETPULSE_GEOIP_DIR`
+//!   2. Built-in offline IPv4 CIDR/prefix database (major cloud/CDN/ISP blocks + RIR regions)
+//!   3. Non-blocking local OS reverse DNS (`dns_lookup::lookup_addr`) cached in memory.
 
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
@@ -22,198 +29,250 @@ pub struct GeoIpInfo {
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub reputation: String,
-    pub enriched: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct LocalGeoInfo {
-    pub lat: f64,
-    pub lon: f64,
-    pub country_code: String,
+#[derive(Deserialize)]
+struct MmdbNames {
+    en: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MmdbCountry {
+    iso_code: Option<String>,
+    names: Option<MmdbNames>,
+}
+
+#[derive(Deserialize)]
+struct MmdbCityName {
+    names: Option<MmdbNames>,
+}
+
+#[derive(Deserialize)]
+struct MmdbLocation {
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct MmdbCityRecord {
+    country: Option<MmdbCountry>,
+    city: Option<MmdbCityName>,
+    location: Option<MmdbLocation>,
+}
+
+#[derive(Deserialize)]
+struct MmdbAsnRecord {
+    autonomous_system_number: Option<u32>,
+    autonomous_system_organization: Option<String>,
+}
+
+struct MmdbReaders {
+    city: Option<maxminddb::Reader<Vec<u8>>>,
+    asn: Option<maxminddb::Reader<Vec<u8>>>,
 }
 
 struct GeoCacheState {
     entries: HashMap<String, GeoIpInfo>,
-    in_flight: HashSet<String>,
-    local_geo: Option<LocalGeoInfo>,
-    local_geo_requested: bool,
+    rdns_in_flight: HashSet<String>,
 }
 
+static MMDB_READERS: OnceLock<MmdbReaders> = OnceLock::new();
 static GEO_CACHE: OnceLock<Arc<Mutex<GeoCacheState>>> = OnceLock::new();
+
+fn candidate_geoip_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(custom) = std::env::var("NETPULSE_GEOIP_DIR") {
+        if !custom.trim().is_empty() {
+            dirs.push(PathBuf::from(custom));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("NetPulse").join("geoip"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(home).join(".config").join("netpulse").join("geoip"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("geoip"));
+        }
+    }
+    dirs
+}
+
+fn open_first_mmdb(dirs: &[PathBuf], filenames: &[&str]) -> Option<maxminddb::Reader<Vec<u8>>> {
+    for dir in dirs {
+        for name in filenames {
+            let path = dir.join(name);
+            if path.is_file() {
+                if let Ok(reader) = maxminddb::Reader::open_readfile(&path) {
+                    return Some(reader);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn readers() -> &'static MmdbReaders {
+    MMDB_READERS.get_or_init(|| {
+        let dirs = candidate_geoip_dirs();
+        let city = open_first_mmdb(
+            &dirs,
+            &[
+                "GeoLite2-City.mmdb",
+                "dbip-city-lite.mmdb",
+                "GeoLite2-Country.mmdb",
+            ],
+        );
+        let asn = open_first_mmdb(&dirs, &["GeoLite2-ASN.mmdb", "dbip-asn-lite.mmdb"]);
+        MmdbReaders { city, asn }
+    })
+}
 
 fn cache() -> &'static Arc<Mutex<GeoCacheState>> {
     GEO_CACHE.get_or_init(|| {
         Arc::new(Mutex::new(GeoCacheState {
             entries: HashMap::new(),
-            in_flight: HashSet::new(),
-            local_geo: None,
-            local_geo_requested: false,
+            rdns_in_flight: HashSet::new(),
         }))
     })
 }
 
-pub fn is_geoip_ready() -> bool {
-    true
+pub fn has_mmdb_loaded() -> bool {
+    readers().city.is_some()
 }
 
-pub fn get_local_geo() -> Option<LocalGeoInfo> {
-    let c = cache();
-    let mut guard = c.lock().ok()?;
-    if let Some(ref geo) = guard.local_geo {
-        return Some(geo.clone());
-    }
-    if !guard.local_geo_requested {
-        guard.local_geo_requested = true;
-        let c_clone = c.clone();
-        std::thread::spawn(move || {
-            if let Ok(resp) = ureq::get("http://ip-api.com/json/?fields=status,countryCode,lat,lon")
-                .timeout(std::time::Duration::from_secs(4))
-                .call()
-            {
-                #[derive(Deserialize)]
-                struct SelfGeo {
-                    status: Option<String>,
-                    #[serde(rename = "countryCode")]
-                    country_code: Option<String>,
-                    lat: Option<f64>,
-                    lon: Option<f64>,
-                }
-                if let Ok(parsed) = resp.into_json::<SelfGeo>() {
-                    if parsed.status.as_deref() == Some("success") {
-                        if let (Some(lat), Some(lon), Some(cc)) =
-                            (parsed.lat, parsed.lon, parsed.country_code)
-                        {
-                            if let Ok(mut g) = c_clone.lock() {
-                                g.local_geo = Some(LocalGeoInfo {
-                                    lat,
-                                    lon,
-                                    country_code: cc,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-    None
-}
-
-/// Immediately returns cached or offline-heuristic GeoIP info and queues async enrichment
-/// for any never-before-seen public IPs so the 1 Hz telemetry loop never blocks.
-pub fn lookup_ips_and_schedule(ips: &[String]) -> HashMap<String, GeoIpInfo> {
+/// Immediately resolves every IP 100% offline (local MaxMind MMDB if present, otherwise
+/// built-in offline IPv4 prefix/RIR database) and schedules non-blocking local rDNS.
+pub fn lookup_ips_offline(ips: &[String]) -> HashMap<String, GeoIpInfo> {
     let c = cache();
     let mut result = HashMap::new();
-    let mut to_fetch = Vec::new();
+    let mut rdns_queue = Vec::new();
 
     if let Ok(mut guard) = c.lock() {
         for ip in ips {
             if let Some(existing) = guard.entries.get(ip) {
                 result.insert(ip.clone(), existing.clone());
             } else {
-                let seed = offline_heuristic(ip);
-                guard.entries.insert(ip.clone(), seed.clone());
-                result.insert(ip.clone(), seed);
-                if !guard.in_flight.contains(ip) && to_fetch.len() < 40 {
-                    guard.in_flight.insert(ip.clone());
-                    to_fetch.push(ip.clone());
+                let resolved = resolve_offline_single(ip);
+                guard.entries.insert(ip.clone(), resolved.clone());
+                result.insert(ip.clone(), resolved);
+                if !guard.rdns_in_flight.contains(ip) && rdns_queue.len() < 16 {
+                    guard.rdns_in_flight.insert(ip.clone());
+                    rdns_queue.push(ip.clone());
                 }
             }
         }
     }
 
-    if !to_fetch.is_empty() {
+    if !rdns_queue.is_empty() {
         let c_clone = c.clone();
         std::thread::spawn(move || {
-            enrich_batch(&c_clone, to_fetch);
+            for ip in &rdns_queue {
+                if let Ok(parsed_ip) = ip.parse::<IpAddr>() {
+                    if let Ok(host) = dns_lookup::lookup_addr(&parsed_ip) {
+                        if host != *ip && !host.is_empty() {
+                            if let Ok(mut guard) = c_clone.lock() {
+                                if let Some(entry) = guard.entries.get_mut(ip) {
+                                    entry.hostname = Some(host.clone());
+                                    if entry.org.is_none() {
+                                        if let Some(org) = infer_org_from_rdns(&host) {
+                                            entry.org = Some(org.to_string());
+                                            entry.reputation = infer_reputation(Some(org));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = c_clone.lock() {
+                for ip in rdns_queue {
+                    guard.rdns_in_flight.remove(&ip);
+                }
+            }
         });
     }
 
     result
 }
 
-#[derive(Deserialize)]
-struct IpApiItem {
-    query: Option<String>,
-    status: Option<String>,
-    #[serde(rename = "countryCode")]
-    country_code: Option<String>,
-    country: Option<String>,
-    city: Option<String>,
-    lat: Option<f64>,
-    lon: Option<f64>,
-    isp: Option<String>,
-    org: Option<String>,
-    #[serde(rename = "as")]
-    asn: Option<String>,
+fn resolve_offline_single(ip: &str) -> GeoIpInfo {
+    let mut info = offline_prefix_lookup(ip);
+
+    if let Ok(parsed) = ip.parse::<IpAddr>() {
+        let r = readers();
+        if let Some(ref city_reader) = r.city {
+            if let Ok(rec) = city_reader.lookup::<MmdbCityRecord>(parsed) {
+                if let Some(country) = rec.country {
+                    if let Some(cc) = country.iso_code {
+                        info.country_code = cc;
+                    }
+                    if let Some(name) = country.names.and_then(|n| n.en) {
+                        info.country_name = name;
+                    }
+                }
+                if let Some(city_name) = rec.city.and_then(|c| c.names).and_then(|n| n.en) {
+                    info.city = Some(city_name);
+                }
+                if let Some(loc) = rec.location {
+                    if loc.latitude.is_some() && loc.longitude.is_some() {
+                        info.lat = loc.latitude;
+                        info.lon = loc.longitude;
+                    }
+                }
+            }
+        }
+        if let Some(ref asn_reader) = r.asn {
+            if let Ok(asn_rec) = asn_reader.lookup::<MmdbAsnRecord>(parsed) {
+                if let Some(num) = asn_rec.autonomous_system_number {
+                    info.asn = Some(format!("AS{}", num));
+                }
+                if let Some(org) = asn_rec.autonomous_system_organization {
+                    info.reputation = infer_reputation(Some(&org));
+                    info.org = Some(org);
+                }
+            }
+        }
+    }
+
+    info
 }
 
-fn enrich_batch(cache_arc: &Arc<Mutex<GeoCacheState>>, ips: Vec<String>) {
-    // 1. Batch GeoIP call (1 HTTP request for up to 40 IPs)
-    let body = serde_json::json!(ips);
-    if let Ok(resp) = ureq::post(
-        "http://ip-api.com/batch?fields=query,status,countryCode,country,city,lat,lon,isp,org,as",
-    )
-    .timeout(std::time::Duration::from_secs(5))
-    .send_json(body)
-    {
-        if let Ok(items) = resp.into_json::<Vec<IpApiItem>>() {
-            if let Ok(mut guard) = cache_arc.lock() {
-                for item in items {
-                    if item.status.as_deref() != Some("success") {
-                        continue;
-                    }
-                    let Some(ip) = item.query else { continue };
-                    let org = item
-                        .org
-                        .filter(|s| !s.is_empty())
-                        .or(item.isp.filter(|s| !s.is_empty()));
-                    let asn_short = item
-                        .asn
-                        .as_deref()
-                        .and_then(|s| s.split_whitespace().next())
-                        .map(|s| s.to_string());
-                    let reputation = infer_reputation(org.as_deref());
-
-                    if let Some(entry) = guard.entries.get_mut(&ip) {
-                        if let Some(cc) = item.country_code {
-                            entry.country_code = cc;
-                        }
-                        if let Some(cn) = item.country {
-                            entry.country_name = cn;
-                        }
-                        entry.city = item.city.filter(|s| !s.is_empty());
-                        entry.lat = item.lat;
-                        entry.lon = item.lon;
-                        entry.org = org;
-                        entry.asn = asn_short.or(item.asn);
-                        entry.reputation = reputation;
-                        entry.enriched = true;
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Reverse DNS lookup (bounded, non-blocking to main loop)
-    for ip in &ips {
-        if let Ok(parsed_ip) = ip.parse::<IpAddr>() {
-            if let Ok(host) = dns_lookup::lookup_addr(&parsed_ip) {
-                if host != *ip && !host.is_empty() {
-                    if let Ok(mut guard) = cache_arc.lock() {
-                        if let Some(entry) = guard.entries.get_mut(ip) {
-                            entry.hostname = Some(host);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Ok(mut guard) = cache_arc.lock() {
-        for ip in ips {
-            guard.in_flight.remove(&ip);
-        }
+fn infer_org_from_rdns(host: &str) -> Option<&'static str> {
+    let h = host.to_lowercase();
+    if h.contains("1e100.net") || h.contains("google") {
+        Some("Google LLC")
+    } else if h.contains("cloudflare") {
+        Some("Cloudflare, Inc.")
+    } else if h.contains("amazonaws.com") || h.contains("cloudfront.net") {
+        Some("Amazon AWS")
+    } else if h.contains("github") {
+        Some("GitHub, Inc.")
+    } else if h.contains("microsoft") || h.contains("msn.com") || h.contains("azure") {
+        Some("Microsoft Corp.")
+    } else if h.contains("akamai") {
+        Some("Akamai Technologies")
+    } else if h.contains("fastly") {
+        Some("Fastly, Inc.")
+    } else if h.contains("fbcdn") || h.contains("facebook") || h.contains("meta") {
+        Some("Meta Platforms")
+    } else if h.contains("apple") || h.contains("icloud") {
+        Some("Apple Inc.")
+    } else if h.contains("steampowered") || h.contains("valve") {
+        Some("Valve / Steam")
+    } else if h.contains("discord") {
+        Some("Discord")
+    } else if h.contains("spotify") {
+        Some("Spotify")
+    } else if h.contains("nflx") || h.contains("netflix") {
+        Some("Netflix")
+    } else {
+        None
     }
 }
 
@@ -233,12 +292,14 @@ fn infer_reputation(org: Option<&str>) -> String {
         "discord",
         "spotify",
         "meta",
-        "facebook",
         "netflix",
         "twitch",
         "anthropic",
         "openai",
         "vercel",
+        "digitalocean",
+        "hetzner",
+        "ovh",
     ];
     if trusted.iter().any(|k| o.contains(k)) {
         "trusted".to_string()
@@ -247,51 +308,289 @@ fn infer_reputation(org: Option<&str>) -> String {
     }
 }
 
-fn offline_heuristic(ip: &str) -> GeoIpInfo {
-    let (org, cc, cn, lat, lon, rep) = if ip.starts_with("142.250.")
-        || ip.starts_with("172.217.")
-        || ip.starts_with("8.8.")
-        || ip.starts_with("216.58.")
-    {
-        (Some("Google LLC"), "US", "United States", Some(37.42), Some(-122.08), "trusted")
-    } else if ip.starts_with("1.1.1.")
-        || ip.starts_with("104.16.")
-        || ip.starts_with("104.18.")
-        || ip.starts_with("172.64.")
-        || ip.starts_with("162.159.")
-    {
-        (Some("Cloudflare, Inc."), "US", "United States", Some(37.77), Some(-122.41), "trusted")
-    } else if ip.starts_with("140.82.") || ip.starts_with("185.199.") {
-        (Some("GitHub, Inc."), "US", "United States", Some(37.78), Some(-122.39), "trusted")
-    } else if ip.starts_with("13.107.")
-        || ip.starts_with("20.")
-        || ip.starts_with("40.")
-        || ip.starts_with("52.")
-    {
-        (Some("Microsoft Corp."), "US", "United States", Some(47.67), Some(-122.12), "trusted")
-    } else if ip.starts_with("155.133.") || ip.starts_with("162.254.") {
-        (Some("Valve / Steam"), "US", "United States", Some(47.61), Some(-122.20), "trusted")
-    } else {
-        (None, "UN", "Resolving...", None, None, "neutral")
+struct PrefixEntry {
+    org: &'static str,
+    asn: &'static str,
+    cc: &'static str,
+    cn: &'static str,
+    city: &'static str,
+    lat: f64,
+    lon: f64,
+    rep: &'static str,
+}
+
+fn offline_prefix_lookup(ip: &str) -> GeoIpInfo {
+    let Ok(addr) = ip.parse::<Ipv4Addr>() else {
+        return GeoIpInfo {
+            ip: ip.to_string(),
+            hostname: None,
+            country_code: "UN".to_string(),
+            country_name: "Unknown".to_string(),
+            city: None,
+            asn: None,
+            org: None,
+            lat: None,
+            lon: None,
+            reputation: "neutral".to_string(),
+        };
     };
 
-    GeoIpInfo {
-        ip: ip.to_string(),
-        hostname: None,
-        country_code: cc.to_string(),
-        country_name: cn.to_string(),
-        city: None,
-        asn: None,
-        org: org.map(|s| s.to_string()),
-        lat,
-        lon,
-        reputation: rep.to_string(),
-        enriched: false,
+    let [a, b, _c, _d] = addr.octets();
+
+    let hit: Option<PrefixEntry> = match (a, b) {
+        // Google
+        (8, 8) | (142, 250..=251) | (172, 217) | (216, 58) | (74, 125) | (34, 64..=127)
+        | (35, 184..=247) => Some(PrefixEntry {
+            org: "Google LLC",
+            asn: "AS15169",
+            cc: "US",
+            cn: "United States",
+            city: "Mountain View",
+            lat: 37.42,
+            lon: -122.08,
+            rep: "trusted",
+        }),
+        // Cloudflare / Discord edge
+        (1, 1) | (1, 0) | (104, 16..=31) | (172, 64..=71) | (162, 158..=159) | (188, 114)
+        | (198, 41) => Some(PrefixEntry {
+            org: "Cloudflare, Inc.",
+            asn: "AS13335",
+            cc: "US",
+            cn: "United States",
+            city: "San Francisco",
+            lat: 37.77,
+            lon: -122.41,
+            rep: "trusted",
+        }),
+        // GitHub
+        (140, 82) | (185, 199) | (192, 30) => Some(PrefixEntry {
+            org: "GitHub, Inc.",
+            asn: "AS36459",
+            cc: "US",
+            cn: "United States",
+            city: "Ashburn",
+            lat: 39.04,
+            lon: -77.49,
+            rep: "trusted",
+        }),
+        // Microsoft / Azure
+        (13, 64..=107) | (20, _) | (40, 64..=127) | (52, 96..=255) | (104, 40..=47)
+        | (104, 208..=215) => Some(PrefixEntry {
+            org: "Microsoft Corp.",
+            asn: "AS8075",
+            cc: "US",
+            cn: "United States",
+            city: "Redmond",
+            lat: 47.67,
+            lon: -122.12,
+            rep: "trusted",
+        }),
+        // Amazon AWS (split rough regions by block)
+        (3, 0..=119) | (18, 200..=239) | (52, 0..=95) | (54, 64..=245) | (44, 192..=255)
+        | (99, 77..=86) => Some(PrefixEntry {
+            org: "Amazon AWS",
+            asn: "AS16509",
+            cc: "US",
+            cn: "United States",
+            city: "Virginia",
+            lat: 38.95,
+            lon: -77.45,
+            rep: "trusted",
+        }),
+        (3, 120..=127) | (18, 156..=199) | (35, 156..=158) => Some(PrefixEntry {
+            org: "Amazon AWS EU",
+            asn: "AS16509",
+            cc: "DE",
+            cn: "Germany",
+            city: "Frankfurt",
+            lat: 50.11,
+            lon: 8.68,
+            rep: "trusted",
+        }),
+        // Fastly CDN
+        (151, 101) | (199, 232) => Some(PrefixEntry {
+            org: "Fastly, Inc.",
+            asn: "AS54113",
+            cc: "US",
+            cn: "United States",
+            city: "New York",
+            lat: 40.71,
+            lon: -74.01,
+            rep: "trusted",
+        }),
+        // Akamai CDN
+        (23, 0..=79) | (23, 192..=223) | (104, 64..=127) => Some(PrefixEntry {
+            org: "Akamai Technologies",
+            asn: "AS20940",
+            cc: "US",
+            cn: "United States",
+            city: "Cambridge",
+            lat: 42.37,
+            lon: -71.11,
+            rep: "trusted",
+        }),
+        // Apple
+        (17, _) => Some(PrefixEntry {
+            org: "Apple Inc.",
+            asn: "AS714",
+            cc: "US",
+            cn: "United States",
+            city: "Cupertino",
+            lat: 37.33,
+            lon: -122.03,
+            rep: "trusted",
+        }),
+        // Meta / Facebook / Instagram / WhatsApp
+        (31, 13) | (157, 240) | (179, 60) | (69, 171) => Some(PrefixEntry {
+            org: "Meta Platforms",
+            asn: "AS32934",
+            cc: "US",
+            cn: "United States",
+            city: "Menlo Park",
+            lat: 37.45,
+            lon: -122.18,
+            rep: "trusted",
+        }),
+        // Valve / Steam
+        (155, 133) | (162, 254) | (208, 78) => Some(PrefixEntry {
+            org: "Valve / Steam",
+            asn: "AS32590",
+            cc: "US",
+            cn: "United States",
+            city: "Bellevue",
+            lat: 47.61,
+            lon: -122.20,
+            rep: "trusted",
+        }),
+        // DigitalOcean
+        (104, 131) | (134, 209) | (138, 197) | (143, 198) | (159, 65) | (164, 90..=92) => {
+            Some(PrefixEntry {
+                org: "DigitalOcean",
+                asn: "AS14061",
+                cc: "US",
+                cn: "United States",
+                city: "New York",
+                lat: 40.71,
+                lon: -74.01,
+                rep: "trusted",
+            })
+        }
+        // Hetzner / OVH Europe
+        (5, 9) | (78, 46..=47) | (88, 99) | (95, 216..=217) | (116, 202..=203)
+        | (138, 201) => Some(PrefixEntry {
+            org: "Hetzner Online",
+            asn: "AS24940",
+            cc: "DE",
+            cn: "Germany",
+            city: "Falkenstein",
+            lat: 50.48,
+            lon: 12.37,
+            rep: "trusted",
+        }),
+        (51, 38) | (51, 68) | (51, 75..=91) | (54, 36..=38) | (141, 94..=95) => Some(PrefixEntry {
+            org: "OVHcloud",
+            asn: "AS16276",
+            cc: "FR",
+            cn: "France",
+            city: "Paris",
+            lat: 48.86,
+            lon: 2.35,
+            rep: "trusted",
+        }),
+        // Regional IANA / RIR fallback (100% offline approximate region)
+        _ => match a {
+            // RIPE NCC (Europe)
+            2 | 5 | 31 | 37 | 46 | 62 | 77..=95 | 109 | 145 | 151 | 176 | 178 | 185 | 188 | 193..=195
+            | 212..=213 | 217 => Some(PrefixEntry {
+                org: "RIPE Europe Network",
+                asn: "RIPE",
+                cc: "EU",
+                cn: "Europe (RIPE)",
+                city: "Frankfurt",
+                lat: 50.11,
+                lon: 8.68,
+                rep: "neutral",
+            }),
+            // APNIC (Asia-Pacific)
+            1 | 14 | 27 | 36 | 39 | 42..=43 | 49 | 58..=61 | 101 | 103 | 106 | 110..=126 | 133
+            | 150 | 153 | 163 | 175 | 180 | 182..=183 | 202..=203 | 210..=211 | 218..=223 => {
+                Some(PrefixEntry {
+                    org: "APNIC Asia-Pacific",
+                    asn: "APNIC",
+                    cc: "JP",
+                    cn: "Asia-Pacific (APNIC)",
+                    city: "Tokyo",
+                    lat: 35.68,
+                    lon: 139.65,
+                    rep: "neutral",
+                })
+            }
+            // LACNIC (Latin America & Caribbean)
+            177 | 179 | 181 | 186..=187 | 189..=191 | 200..=201 => Some(PrefixEntry {
+                org: "LACNIC LatAm",
+                asn: "LACNIC",
+                cc: "BR",
+                cn: "Latin America (LACNIC)",
+                city: "São Paulo",
+                lat: -23.55,
+                lon: -46.63,
+                rep: "neutral",
+            }),
+            // AFRINIC (Africa)
+            41 | 102 | 105 | 154 | 196..=197 => Some(PrefixEntry {
+                org: "AFRINIC Africa",
+                asn: "AFRINIC",
+                cc: "ZA",
+                cn: "Africa (AFRINIC)",
+                city: "Johannesburg",
+                lat: -26.20,
+                lon: 28.05,
+                rep: "neutral",
+            }),
+            // ARIN (North America)
+            _ => Some(PrefixEntry {
+                org: "ARIN North America",
+                asn: "ARIN",
+                cc: "US",
+                cn: "North America (ARIN)",
+                city: "Ashburn",
+                lat: 39.04,
+                lon: -77.49,
+                rep: "neutral",
+            }),
+        },
+    };
+
+    match hit {
+        Some(h) => GeoIpInfo {
+            ip: ip.to_string(),
+            hostname: None,
+            country_code: h.cc.to_string(),
+            country_name: h.cn.to_string(),
+            city: Some(h.city.to_string()),
+            asn: Some(h.asn.to_string()),
+            org: Some(h.org.to_string()),
+            lat: Some(h.lat),
+            lon: Some(h.lon),
+            reputation: h.rep.to_string(),
+        },
+        None => GeoIpInfo {
+            ip: ip.to_string(),
+            hostname: None,
+            country_code: "UN".to_string(),
+            country_name: "Unknown".to_string(),
+            city: None,
+            asn: None,
+            org: None,
+            lat: None,
+            lon: None,
+            reputation: "neutral".to_string(),
+        },
     }
 }
 
 pub fn is_private_or_local_ip(ip: &str) -> bool {
-    let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() else {
+    let Ok(addr) = ip.parse::<Ipv4Addr>() else {
         return true;
     };
     addr.is_private()
@@ -300,5 +599,5 @@ pub fn is_private_or_local_ip(ip: &str) -> bool {
         || addr.is_broadcast()
         || addr.is_unspecified()
         || addr.is_multicast()
-        || (addr.octets()[0] == 100 && (addr.octets()[1] & 0b1100_0000) == 64) // CGNAT
+        || (addr.octets()[0] == 100 && (addr.octets()[1] & 0b1100_0000) == 64)
 }

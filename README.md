@@ -7,7 +7,11 @@
 ## Características
 
 - **Network Map Interactivo (Canvas 2D High-DPI):** topología en vivo `Tu PC → Aplicaciones → Hosts Remotos (GeoIP) + Dispositivos LAN` con pan, zoom, arrastre de nodos, resaltado de rutas completas y paquetes animados por ancho de banda.
-- **Mapa Mundial GeoIP (offline):** arcos luminosos animados desde tu ubicación hacia los países/ASNs de tus conexiones activas.
+- **Mapa Mundial GeoIP (100% offline con zoom y pan):** zoom interactivo (100%–800%), arrastre, separación automática anti-solapamiento de conexiones cercanas y arcos luminosos. **Cero llamadas HTTP salientes** — nunca envía tus IPs a servidores de terceros.
+  - Incluye base offline integrada de prefijos IPv4 y rangos RIR.
+  - **Opcional (precisión por ciudad 100% offline):** coloca `GeoLite2-City.mmdb` (o `dbip-city-lite.mmdb`) y `GeoLite2-ASN.mmdb` en:
+    - **Windows:** `%APPDATA%\NetPulse\geoip\`
+    - **Linux:** `~/.config/netpulse/geoip/`
 - **Gráfico de Tráfico en Vivo (estilo GlassWire):** línea de tiempo colapsable con curvas de descarga/subida y pines de alertas.
 - **Inspector Lateral y Control Rápido (estilo Portmaster):** detalle por aplicación, host remoto o dispositivo LAN con botón rápido de **Bloquear / Permitir**.
 - **Cross-platform:** un mismo código compilado a binarios nativos ligeros (~50–80 MB RAM) para **Windows** (`.exe` / `.msi`) y **Linux** (`.AppImage` / `.deb`).

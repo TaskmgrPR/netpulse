@@ -36,8 +36,6 @@ impl TelemetryEngine {
     pub fn new() -> Self {
         let elevated = collectors::is_elevated();
         let host_identity = collectors::get_host_identity();
-        // Trigger background local GeoIP resolution so World Map originates from user's real region
-        let _ = geoip::get_local_geo();
 
         Self {
             tick_count: 0,
@@ -70,13 +68,13 @@ impl TelemetryEngine {
             etw_active: true, // Active live NIC + socket throughput telemetry
             ip_helper_active: true,
             lan_scanner_active: true,
-            geoip_loaded: geoip::is_geoip_ready(),
+            geoip_loaded: geoip::has_mmdb_loaded(),
             firewall_ready: self.elevated,
             message: Some(if self.elevated {
-                "Motor nativo activo con privilegios completos (Telemetría + Firewall en vivo)."
+                "Motor nativo 100% offline activo con privilegios completos (Telemetría + Firewall)."
                     .to_string()
             } else {
-                "Motor nativo activo en modo estándar (ejecuta como Admin/sudo para aplicar bloqueos de Firewall)."
+                "Motor nativo 100% offline activo (ejecuta como Admin/sudo para aplicar bloqueos de Firewall)."
                     .to_string()
             }),
         }
@@ -413,9 +411,9 @@ impl TelemetryEngine {
                 .then(a.name.cmp(&b.name))
         });
 
-        // 7. Enrich remote public IPs with GeoIP + rDNS
+        // 7. Enrich remote public IPs 100% offline (local MMDB or built-in prefix DB + local rDNS)
         let remote_ip_list: Vec<String> = remote_ips_set.into_iter().collect();
-        let geo_map = geoip::lookup_ips_and_schedule(&remote_ip_list);
+        let geo_map = geoip::lookup_ips_offline(&remote_ip_list);
 
         let mut remote_hosts: Vec<RemoteHostNode> = remote_ip_list
             .into_iter()
@@ -499,7 +497,6 @@ impl TelemetryEngine {
             });
         }
 
-        let local_geo = geoip::get_local_geo();
         let active_connections = edges.iter().filter(|e| !e.blocked).count() as u32;
         let first_alert_id = alerts.first().map(|a| a.id.clone());
 
@@ -512,9 +509,9 @@ impl TelemetryEngine {
                 local_ip: self.host_identity.local_ip.clone(),
                 gateway_ip: self.host_identity.gateway_ip.clone(),
                 interface_name: self.host_identity.interface_name.clone(),
-                lat: local_geo.as_ref().map(|g| g.lat),
-                lon: local_geo.as_ref().map(|g| g.lon),
-                country_code: local_geo.map(|g| g.country_code),
+                lat: None,
+                lon: None,
+                country_code: None,
             },
             totals: BandwidthTotals {
                 rx_bps: total_rx_bps,

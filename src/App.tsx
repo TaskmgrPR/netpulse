@@ -160,6 +160,7 @@ export const App: React.FC = () => {
               {viewMode === "world" && (
                 <WorldGeoMap
                   snapshot={snapshot}
+                  engineStatus={engineStatus}
                   filter={filter}
                   searchQuery={searchQuery}
                   selected={selected}
