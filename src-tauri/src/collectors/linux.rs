@@ -1,8 +1,8 @@
-//! Native Linux telemetry & firewall implementation via /proc, /sys, and nftables/iptables.
+//! Native Linux telemetry & firewall implementation via /proc (IPv4 + IPv6) and iptables/ip6tables.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
 use crate::collectors::oui;
@@ -14,7 +14,6 @@ use crate::models::{
 };
 
 pub fn is_elevated() -> bool {
-    // Check effective UID == 0 from /proc/self/status without external crates
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("Uid:") {
@@ -37,9 +36,8 @@ pub fn get_host_identity() -> HostIdentity {
         .unwrap_or_else(|| "LINUX-HOST".to_string());
 
     let local_ip = detect_local_ip_fallback();
-    let (iface, gateway_ip) = get_default_route().unwrap_or_else(|| {
-        ("eth0".to_string(), "192.168.1.1".to_string())
-    });
+    let (iface, gateway_ip) =
+        get_default_route().unwrap_or_else(|| ("eth0".to_string(), "192.168.1.1".to_string()));
 
     HostIdentity {
         hostname,
@@ -117,8 +115,11 @@ pub fn sample_interface_counters() -> InterfaceCounters {
 pub fn sample_sockets() -> Vec<RawSocket> {
     let inode_to_pid = build_inode_pid_map();
     let mut out = Vec::new();
-    parse_proc_net("/proc/net/tcp", TransportProtocol::Tcp, &inode_to_pid, &mut out);
-    parse_proc_net("/proc/net/udp", TransportProtocol::Udp, &inode_to_pid, &mut out);
+    // Read BOTH IPv4 and IPv6/dual-stack socket tables
+    parse_proc_net("/proc/net/tcp", TransportProtocol::Tcp, false, &inode_to_pid, &mut out);
+    parse_proc_net("/proc/net/tcp6", TransportProtocol::Tcp, true, &inode_to_pid, &mut out);
+    parse_proc_net("/proc/net/udp", TransportProtocol::Udp, false, &inode_to_pid, &mut out);
+    parse_proc_net("/proc/net/udp6", TransportProtocol::Udp, true, &inode_to_pid, &mut out);
     out
 }
 
@@ -161,6 +162,7 @@ fn build_inode_pid_map() -> HashMap<u64, u32> {
 fn parse_proc_net(
     path: &str,
     protocol: TransportProtocol,
+    is_v6: bool,
     inode_to_pid: &HashMap<u64, u32>,
     out: &mut Vec<RawSocket>,
 ) {
@@ -173,10 +175,10 @@ fn parse_proc_net(
         if cols.len() < 10 {
             continue;
         }
-        let Some((local_ip, local_port)) = parse_hex_endpoint(cols[1]) else {
+        let Some((local_ip, local_port)) = parse_hex_endpoint(cols[1], is_v6) else {
             continue;
         };
-        let Some((remote_ip, remote_port)) = parse_hex_endpoint(cols[2]) else {
+        let Some((remote_ip, remote_port)) = parse_hex_endpoint(cols[2], is_v6) else {
             continue;
         };
 
@@ -197,6 +199,7 @@ fn parse_proc_net(
         };
 
         let inode = cols[9].parse::<u64>().unwrap_or(0);
+        // 0 means socket inode could not be mapped (typically unprivileged /proc/<pid>/fd)
         let pid = inode_to_pid.get(&inode).copied().unwrap_or(0);
 
         out.push(RawSocket {
@@ -211,24 +214,53 @@ fn parse_proc_net(
     }
 }
 
-fn parse_hex_endpoint(raw: &str) -> Option<(Ipv4Addr, u16)> {
+fn parse_hex_endpoint(raw: &str, is_v6: bool) -> Option<(IpAddr, u16)> {
     let (ip_hex, port_hex) = raw.split_once(':')?;
-    let ip_u32 = u32::from_str_radix(ip_hex, 16).ok()?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
-    // /proc/net/tcp stores IPv4 in host-endian network-byte representation
-    Some((Ipv4Addr::from(ip_u32.to_ne_bytes()), port))
+
+    if !is_v6 {
+        let ip_u32 = u32::from_str_radix(ip_hex, 16).ok()?;
+        return Some((IpAddr::V4(Ipv4Addr::from(ip_u32.to_ne_bytes())), port));
+    }
+
+    // Linux /proc/net/{tcp6,udp6} encodes IPv6 as 4 host-endian 32-bit hex words (32 hex chars)
+    if ip_hex.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for i in 0..4 {
+        let word = u32::from_str_radix(&ip_hex[i * 8..(i + 1) * 8], 16).ok()?;
+        let wb = word.to_ne_bytes();
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&wb);
+    }
+    let v6 = Ipv6Addr::from(bytes);
+    // Unwrap dual-stack IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) to canonical IPv4
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        Some((IpAddr::V4(v4), port))
+    } else {
+        Some((IpAddr::V6(v6), port))
+    }
 }
 
 pub fn sample_processes(pids: &HashSet<u32>) -> HashMap<u32, RawProcessInfo> {
+    let elevated = is_elevated();
     let mut map = HashMap::new();
     for &pid in pids {
         if pid == 0 {
+            let (name, path) = if elevated {
+                ("system-socket".to_string(), "Kernel / Unowned Socket".to_string())
+            } else {
+                (
+                    "protected-process".to_string(),
+                    "Ejecuta con sudo para identificar procesos de otros usuarios/root".to_string(),
+                )
+            };
             map.insert(
                 0,
                 RawProcessInfo {
                     pid: 0,
-                    process_name: "kernel".to_string(),
-                    exe_path: "/proc/kcore".to_string(),
+                    process_name: name,
+                    exe_path: path,
                     io_read_bytes: 0,
                     io_write_bytes: 0,
                 },
@@ -355,24 +387,28 @@ pub async fn scan_lan_now() -> Result<LanScanResult, String> {
     })
 }
 
+/// Honest Linux per-app firewall handler:
+/// Standard iptables cannot filter safely by executable path (only by UID/cgroup/eBPF).
+/// Never return fake `success: true` when no real kernel rule was enforced.
 pub async fn apply_app_policy(
     app_id: &str,
     _exe_path: &str,
-    policy: FirewallPolicy,
+    _policy: FirewallPolicy,
 ) -> Result<PolicyResult, String> {
     if !is_elevated() {
         return Ok(PolicyResult {
             success: false,
-            message: "Ejecuta NetPulse con permisos root (sudo) para aplicar reglas de firewall en Linux."
-                .to_string(),
+            message:
+                "En Linux el firewall requiere root (sudo). Además, iptables solo soporta bloqueo por IP remota (bloqueo por app vía cgroup/eBPF en desarrollo)."
+                    .to_string(),
         });
     }
 
     Ok(PolicyResult {
-        success: true,
+        success: false,
         message: format!(
-            "Linux Firewall: política {:?} registrada para {} (bloqueo por IP activo en iptables/nftables).",
-            policy, app_id
+            "Bloqueo por aplicación ({}) aún no disponible con iptables en Linux (evitamos bloquear tu usuario entero). Usa el bloqueo por IP remota desde el Inspector.",
+            app_id
         ),
     })
 }
@@ -381,58 +417,103 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
     if !is_elevated() {
         return Ok(PolicyResult {
             success: false,
-            message: "Ejecuta NetPulse con sudo/root para bloquear IPs con iptables/nftables."
+            message: "Ejecuta NetPulse con sudo/root para bloquear IPs con iptables/ip6tables."
                 .to_string(),
         });
     }
 
-    let ip_owned = ip.to_string();
+    let parsed: IpAddr = match ip.trim().parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            return Ok(PolicyResult {
+                success: false,
+                message: format!("Dirección IP inválida: {}", ip),
+            });
+        }
+    };
+    if parsed.is_loopback() || parsed.is_unspecified() {
+        return Ok(PolicyResult {
+            success: false,
+            message: "Por seguridad, no se permite bloquear direcciones loopback o 0.0.0.0/::."
+                .to_string(),
+        });
+    }
+
+    let bin = if parsed.is_ipv6() { "ip6tables" } else { "iptables" };
+    let ip_str = parsed.to_string();
+
     tokio::task::spawn_blocking(move || {
-        let comment = format!("NetPulse_{}", ip_owned);
+        let comment = format!("NetPulse_{}", ip_str);
+        let out_spec = [
+            "OUTPUT", "-d", &ip_str, "-m", "comment", "--comment", &comment, "-j", "DROP",
+        ];
+        let in_spec = [
+            "INPUT", "-s", &ip_str, "-m", "comment", "--comment", &comment, "-j", "DROP",
+        ];
+
         if blocked {
-            let out_ok = Command::new("iptables")
-                .args([
-                    "-I", "OUTPUT", "-d", &ip_owned, "-m", "comment", "--comment", &comment, "-j",
-                    "DROP",
-                ])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            let in_ok = Command::new("iptables")
-                .args([
-                    "-I", "INPUT", "-s", &ip_owned, "-m", "comment", "--comment", &comment, "-j",
-                    "DROP",
-                ])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+            let out_ok = ensure_rule_present(bin, &out_spec);
+            let in_ok = ensure_rule_present(bin, &in_spec);
             PolicyResult {
                 success: out_ok && in_ok,
                 message: if out_ok && in_ok {
-                    format!("iptables: tráfico bloqueado hacia {}", ip_owned)
+                    format!("{}: tráfico bloqueado hacia {}", bin, ip_str)
                 } else {
-                    format!("No se pudo bloquear {} vía iptables", ip_owned)
+                    format!("No se pudo aplicar la regla en {} para {}", bin, ip_str)
                 },
             }
         } else {
-            let _ = Command::new("iptables")
-                .args([
-                    "-D", "OUTPUT", "-d", &ip_owned, "-m", "comment", "--comment", &comment, "-j",
-                    "DROP",
-                ])
-                .status();
-            let _ = Command::new("iptables")
-                .args([
-                    "-D", "INPUT", "-s", &ip_owned, "-m", "comment", "--comment", &comment, "-j",
-                    "DROP",
-                ])
-                .status();
+            let out_removed = remove_all_matching_rules(bin, &out_spec);
+            let in_removed = remove_all_matching_rules(bin, &in_spec);
             PolicyResult {
-                success: true,
-                message: format!("iptables: tráfico restaurado para {}", ip_owned),
+                success: out_removed && in_removed,
+                message: if out_removed && in_removed {
+                    format!("{}: tráfico restaurado para {}", bin, ip_str)
+                } else {
+                    format!("Error al eliminar regla de {} para {}", bin, ip_str)
+                },
             }
         }
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+fn rule_exists(bin: &str, spec: &[&str]) -> bool {
+    Command::new(bin)
+        .arg("-C")
+        .args(spec)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn ensure_rule_present(bin: &str, spec: &[&str]) -> bool {
+    if rule_exists(bin, spec) {
+        return true;
+    }
+    Command::new(bin)
+        .arg("-I")
+        .args(spec)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn remove_all_matching_rules(bin: &str, spec: &[&str]) -> bool {
+    for _ in 0..8 {
+        if !rule_exists(bin, spec) {
+            return true;
+        }
+        let ok = Command::new(bin)
+            .arg("-D")
+            .args(spec)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return false;
+        }
+    }
+    !rule_exists(bin, spec)
 }

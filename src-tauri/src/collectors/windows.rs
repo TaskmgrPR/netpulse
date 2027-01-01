@@ -534,8 +534,25 @@ pub async fn apply_app_policy(
         });
     }
 
+    let trimmed_exe = exe_path.trim();
+    if trimmed_exe.is_empty()
+        || trimmed_exe.chars().any(|c| c.is_control() || matches!(c, '"' | '|' | '&' | ';' | '='))
+    {
+        return Ok(PolicyResult {
+            success: false,
+            message: "Ruta de ejecutable inválida o con caracteres no permitidos.".to_string(),
+        });
+    }
+    let path_obj = std::path::Path::new(trimmed_exe);
+    if !path_obj.is_absolute() || !path_obj.is_file() {
+        return Ok(PolicyResult {
+            success: false,
+            message: format!("No se encontró el ejecutable en disco: {}", trimmed_exe),
+        });
+    }
+
     let rule_name = format!("NetPulse_Block_{}", sanitize_rule_name(app_id));
-    let exe = exe_path.to_string();
+    let exe = trimmed_exe.to_string();
 
     tokio::task::spawn_blocking(move || match policy {
         FirewallPolicy::Block => {
@@ -600,8 +617,25 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
         });
     }
 
-    let ip_owned = ip.to_string();
-    let rule_name = format!("NetPulse_Block_IP_{}", sanitize_rule_name(ip));
+    let parsed: std::net::IpAddr = match ip.trim().parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            return Ok(PolicyResult {
+                success: false,
+                message: format!("Dirección IP inválida: {}", ip),
+            });
+        }
+    };
+    if parsed.is_loopback() || parsed.is_unspecified() {
+        return Ok(PolicyResult {
+            success: false,
+            message: "Por seguridad, no se permite bloquear direcciones loopback o 0.0.0.0/::."
+                .to_string(),
+        });
+    }
+
+    let ip_owned = parsed.to_string();
+    let rule_name = format!("NetPulse_Block_IP_{}", sanitize_rule_name(&ip_owned));
 
     tokio::task::spawn_blocking(move || {
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name)]);

@@ -320,7 +320,7 @@ struct PrefixEntry {
 }
 
 fn offline_prefix_lookup(ip: &str) -> GeoIpInfo {
-    let Ok(addr) = ip.parse::<Ipv4Addr>() else {
+    let Ok(parsed) = ip.parse::<IpAddr>() else {
         return GeoIpInfo {
             ip: ip.to_string(),
             hostname: None,
@@ -333,6 +333,17 @@ fn offline_prefix_lookup(ip: &str) -> GeoIpInfo {
             lon: None,
             reputation: "neutral".to_string(),
         };
+    };
+
+    let addr = match parsed {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4
+            } else {
+                return offline_v6_prefix_lookup(ip, v6);
+            }
+        }
     };
 
     let [a, b, _c, _d] = addr.octets();
@@ -589,10 +600,91 @@ fn offline_prefix_lookup(ip: &str) -> GeoIpInfo {
     }
 }
 
+fn offline_v6_prefix_lookup(ip: &str, v6: std::net::Ipv6Addr) -> GeoIpInfo {
+    let seg = v6.segments();
+    let (org, asn, cc, cn, city, lat, lon, rep) = match (seg[0], seg[1]) {
+        (0x2607, 0xf8b0) | (0x2001, 0x4860) | (0x2a00, 0x1450) => (
+            "Google LLC", "AS15169", "US", "United States", "Mountain View", 37.42, -122.08, "trusted",
+        ),
+        (0x2606, 0x4700) | (0x2400, 0xcb00) | (0x2803, 0xf800) => (
+            "Cloudflare, Inc.", "AS13335", "US", "United States", "San Francisco", 37.77, -122.41, "trusted",
+        ),
+        (0x2606, 0x50c0) => (
+            "GitHub, Inc.", "AS36459", "US", "United States", "Ashburn", 39.04, -77.49, "trusted",
+        ),
+        (0x2603, 0x1000..=0x10ff) | (0x2620, 0x01ec) => (
+            "Microsoft Corp.", "AS8075", "US", "United States", "Redmond", 47.67, -122.12, "trusted",
+        ),
+        (0x2600, 0x1f00..=0x1fff) | (0x2406, 0xda00..=0xdaff) => (
+            "Amazon AWS", "AS16509", "US", "United States", "Virginia", 38.95, -77.45, "trusted",
+        ),
+        (0x2a03, 0x2880) => (
+            "Meta Platforms", "AS32934", "US", "United States", "Menlo Park", 37.45, -122.18, "trusted",
+        ),
+        (0x2a04, 0x4e42) => (
+            "Fastly, Inc.", "AS54113", "US", "United States", "New York", 40.71, -74.01, "trusted",
+        ),
+        (0x2600, 0x1400..=0x14ff) => (
+            "Akamai Technologies", "AS20940", "US", "United States", "Cambridge", 42.37, -71.11, "trusted",
+        ),
+        (0x2620, 0x0149) => (
+            "Apple Inc.", "AS714", "US", "United States", "Cupertino", 37.33, -122.03, "trusted",
+        ),
+        // Regional IANA IPv6 RIR blocks
+        (0x2a00..=0x2aff, _) => (
+            "RIPE Europe IPv6", "RIPE", "EU", "Europe (RIPE)", "Frankfurt", 50.11, 8.68, "neutral",
+        ),
+        (0x2400..=0x24ff, _) => (
+            "APNIC Asia-Pacific IPv6", "APNIC", "JP", "Asia-Pacific (APNIC)", "Tokyo", 35.68, 139.65, "neutral",
+        ),
+        (0x2800..=0x28ff, _) => (
+            "LACNIC LatAm IPv6", "LACNIC", "BR", "Latin America (LACNIC)", "São Paulo", -23.55, -46.63, "neutral",
+        ),
+        (0x2c00..=0x2cff, _) => (
+            "AFRINIC Africa IPv6", "AFRINIC", "ZA", "Africa (AFRINIC)", "Johannesburg", -26.20, 28.05, "neutral",
+        ),
+        _ => (
+            "ARIN North America IPv6", "ARIN", "US", "North America (ARIN)", "Ashburn", 39.04, -77.49, "neutral",
+        ),
+    };
+
+    GeoIpInfo {
+        ip: ip.to_string(),
+        hostname: None,
+        country_code: cc.to_string(),
+        country_name: cn.to_string(),
+        city: Some(city.to_string()),
+        asn: Some(asn.to_string()),
+        org: Some(org.to_string()),
+        lat: Some(lat),
+        lon: Some(lon),
+        reputation: rep.to_string(),
+    }
+}
+
 pub fn is_private_or_local_ip(ip: &str) -> bool {
-    let Ok(addr) = ip.parse::<Ipv4Addr>() else {
+    let Ok(addr) = ip.parse::<IpAddr>() else {
         return true;
     };
+    match addr {
+        IpAddr::V4(v4) => is_private_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_v4(v4);
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+        }
+    }
+}
+
+fn is_private_v4(addr: Ipv4Addr) -> bool {
     addr.is_private()
         || addr.is_loopback()
         || addr.is_link_local()

@@ -3,7 +3,7 @@ pub mod commands;
 pub mod engine;
 pub mod models;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
 use crate::commands::{now_ms, AppState};
@@ -20,10 +20,10 @@ pub fn run() {
             let state = app_state.clone();
 
             tauri::async_runtime::spawn(async move {
-                let mut engine = TelemetryEngine::new();
-                {
+                let engine = Arc::new(Mutex::new(TelemetryEngine::new()));
+                if let Ok(eng) = engine.lock() {
                     let mut st = state.engine_status.write().await;
-                    *st = engine.engine_status();
+                    *st = eng.engine_status();
                 }
 
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -32,18 +32,26 @@ pub fn run() {
                     let policies = state.app_policies.read().await.clone();
                     let blocked = state.blocked_ips.read().await.clone();
                     let ts = now_ms();
+                    let eng_ref = engine.clone();
 
-                    // Run OS socket/process sampling on blocking pool so UI event loop stays silky smooth
-                    let (snapshot, alerts) = engine.sample_tick(ts, &policies, &blocked);
+                    // Run synchronous OS socket /proc and Win32 sampling off Tokio's async worker pool
+                    let tick_result = tokio::task::spawn_blocking(move || {
+                        let mut guard = eng_ref
+                            .lock()
+                            .map_err(|_| "TelemetryEngine mutex poisoned".to_string())?;
+                        Ok::<_, String>(guard.sample_tick(ts, &policies, &blocked))
+                    })
+                    .await;
 
-                    {
-                        let mut snap_lock = state.latest_snapshot.write().await;
-                        *snap_lock = snapshot.clone();
-                    }
-
-                    let _ = handle.emit("netpulse://snapshot", &snapshot);
-                    for alert in alerts {
-                        let _ = handle.emit("netpulse://alert", &alert);
+                    if let Ok(Ok((snapshot, alerts))) = tick_result {
+                        {
+                            let mut snap_lock = state.latest_snapshot.write().await;
+                            *snap_lock = snapshot.clone();
+                        }
+                        let _ = handle.emit("netpulse://snapshot", &snapshot);
+                        for alert in alerts {
+                            let _ = handle.emit("netpulse://alert", &alert);
+                        }
                     }
                 }
             });

@@ -2,8 +2,8 @@
 
 @layer base {
   :root {
-    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --font-sans: "Segoe UI", system-ui, -apple-system, "Ubuntu", "Cantarell", sans-serif;
+    --font-mono: "Cascadia Mono", "JetBrains Mono", "Consolas", "Liberation Mono", ui-monospace, monospace;
   }
 
   * {

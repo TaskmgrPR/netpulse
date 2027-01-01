@@ -133,6 +133,8 @@ pub fn friendly_app_name(process_name: &str) -> String {
         "dockerd" | "com.docker.backend" => "Docker".to_string(),
         "node" => "Node.js".to_string(),
         "python" | "python3" => "Python".to_string(),
+        "protected-process" => "Protected Process (sudo)".to_string(),
+        "system-socket" => "System Socket".to_string(),
         _ => {
             let mut chars = base.chars();
             match chars.next() {

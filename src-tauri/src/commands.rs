@@ -23,10 +23,16 @@ impl AppState {
         let elevated = collectors::is_elevated();
         let host = collectors::get_host_identity();
 
+        let initial_mode = if elevated {
+            EngineMode::Live
+        } else {
+            EngineMode::Partial
+        };
+
         Self {
             latest_snapshot: RwLock::new(TelemetrySnapshot {
                 timestamp_ms: now,
-                engine_mode: EngineMode::Live,
+                engine_mode: initial_mode.clone(),
                 elevated,
                 local_host: LocalHostInfo {
                     hostname: host.hostname,
@@ -50,9 +56,9 @@ impl AppState {
                 },
             }),
             engine_status: RwLock::new(EngineStatus {
-                engine_mode: EngineMode::Live,
+                engine_mode: initial_mode,
                 elevated,
-                etw_active: true,
+                etw_active: false,
                 ip_helper_active: true,
                 lan_scanner_active: true,
                 geoip_loaded: crate::collectors::geoip::has_mmdb_loaded(),
@@ -106,13 +112,29 @@ pub async fn set_host_block(
     ip: String,
     blocked: bool,
 ) -> Result<PolicyResult, String> {
-    let result = firewall::apply_host_block(&ip, blocked).await?;
+    let parsed: std::net::IpAddr = match ip.trim().parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            return Ok(PolicyResult {
+                success: false,
+                message: format!("Dirección IP inválida: {}", ip),
+            });
+        }
+    };
+    if parsed.is_loopback() || parsed.is_unspecified() {
+        return Ok(PolicyResult {
+            success: false,
+            message: "No se permite bloquear direcciones loopback o no especificadas.".to_string(),
+        });
+    }
+    let canonical_ip = parsed.to_string();
+    let result = firewall::apply_host_block(&canonical_ip, blocked).await?;
     if result.success {
         let mut set = state.blocked_ips.write().await;
         if blocked {
-            set.insert(ip);
+            set.insert(canonical_ip);
         } else {
-            set.remove(&ip);
+            set.remove(&canonical_ip);
         }
     }
     Ok(result)

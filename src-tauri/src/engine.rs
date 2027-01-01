@@ -60,21 +60,21 @@ impl TelemetryEngine {
         let mode = if self.elevated {
             EngineMode::Live
         } else {
-            EngineMode::Live
+            EngineMode::Partial
         };
         EngineStatus {
             engine_mode: mode,
             elevated: self.elevated,
-            etw_active: true, // Active live NIC + socket throughput telemetry
+            etw_active: false, // Uses native NIC counters + socket tables (ETW per-socket planned)
             ip_helper_active: true,
             lan_scanner_active: true,
             geoip_loaded: geoip::has_mmdb_loaded(),
             firewall_ready: self.elevated,
             message: Some(if self.elevated {
-                "Motor nativo 100% offline activo con privilegios completos (Telemetría + Firewall)."
+                "Motor nativo 100% offline con privilegios completos (Sockets IPv4/IPv6 + Firewall)."
                     .to_string()
             } else {
-                "Motor nativo 100% offline activo (ejecuta como Admin/sudo para aplicar bloqueos de Firewall)."
+                "Modo parcial sin privilegios: conexiones activas visibles; ejecuta como Admin/sudo para Firewall y procesos protegidos."
                     .to_string()
             }),
         }
@@ -502,7 +502,11 @@ impl TelemetryEngine {
 
         let snapshot = TelemetrySnapshot {
             timestamp_ms: now_ms,
-            engine_mode: EngineMode::Live,
+            engine_mode: if self.elevated {
+                EngineMode::Live
+            } else {
+                EngineMode::Partial
+            },
             elevated: self.elevated,
             local_host: LocalHostInfo {
                 hostname: self.host_identity.hostname.clone(),
