@@ -14,7 +14,7 @@ use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetBestInterface, GetExtendedTcpTable, GetIfTable2, GetIpForwardTable,
-    GetIpNetTable, MIB_IF_TABLE2, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE, MIB_IPNETROW,
+    GetIpNetTable, MIB_IF_TABLE2, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE, MIB_IPNETROW_LH,
     MIB_IPNETTABLE, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
     MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
 };
@@ -548,7 +548,7 @@ pub fn list_lan_devices(gateway_ip: &str, now_ms: u64) -> Vec<LanDeviceNode> {
             return devices;
         }
 
-        let rows: Vec<MIB_IPNETROW> =
+        let rows: Vec<MIB_IPNETROW_LH> =
             read_win32_table_rows(&buf, offset_of!(MIB_IPNETTABLE, table));
 
         for row in rows {
