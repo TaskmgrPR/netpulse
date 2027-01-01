@@ -1,20 +1,25 @@
-//! Native Windows telemetry & firewall implementation using Win32 IP Helper & Windows Firewall.
+//! Hardened native Windows telemetry & firewall collector (Win32 IP Helper IPv4/IPv6 + Windows Firewall).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::net::Ipv4Addr;
+use std::mem::{offset_of, size_of};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetBestInterface, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2,
-    GetIpForwardTable, GetIpNetTable, MIB_IF_TABLE2, MIB_IPFORWARDTABLE, MIB_IPNETTABLE,
-    MIB_TCPTABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    FreeMibTable, GetBestInterface, GetExtendedTcpTable, GetIfTable2, GetIpForwardTable,
+    GetIpNetTable, MIB_IF_TABLE2, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE, MIB_IPNETROW,
+    MIB_IPNETTABLE, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::Networking::WinSock::AF_INET;
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessIoCounters, OpenProcess, OpenProcessToken,
@@ -31,24 +36,85 @@ use crate::models::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_FFI_RETRIES: usize = 4;
+static LAN_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard for Win32 HANDLE so handles never leak on early returns or panics.
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// RAII guard for `GetIfTable2` MIB allocation.
+struct OwnedIfTable2(*mut MIB_IF_TABLE2);
+impl Drop for OwnedIfTable2 {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                FreeMibTable(self.0 as *const c_void);
+            }
+        }
+    }
+}
+
+/// Allocates an 8-byte aligned buffer large enough for `byte_len` bytes (prevents alignment UB).
+fn aligned_u64_buf(byte_len: usize) -> Vec<u64> {
+    let words = (byte_len + 7) / 8;
+    vec![0u64; words.max(1)]
+}
+
+/// Safely reads `dwNumEntries` and iterates variable-length Win32 table rows with strict bounds checking.
+unsafe fn read_win32_table_rows<Row: Copy>(
+    buf: &[u64],
+    rows_offset: usize,
+) -> Vec<Row> {
+    let byte_len = buf.len() * size_of::<u64>();
+    if byte_len < size_of::<u32>() || byte_len < rows_offset {
+        return Vec::new();
+    }
+    let base = buf.as_ptr() as *const u8;
+    let count = std::ptr::read_unaligned(base as *const u32) as usize;
+    let Some(rows_bytes) = count.checked_mul(size_of::<Row>()) else {
+        return Vec::new();
+    };
+    let Some(total_needed) = rows_offset.checked_add(rows_bytes) else {
+        return Vec::new();
+    };
+    if total_needed > byte_len {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let row_ptr = base.add(rows_offset + i * size_of::<Row>()) as *const Row;
+        out.push(std::ptr::read_unaligned(row_ptr));
+    }
+    out
+}
 
 pub fn is_elevated() -> bool {
     unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+        let mut raw_token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token).is_err() {
             return false;
         }
+        let token = OwnedHandle(raw_token);
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
         let mut ret_len = 0u32;
         let ok = GetTokenInformation(
-            token,
+            token.0,
             TokenElevation,
             Some(&mut elevation as *mut _ as *mut c_void),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            size_of::<TOKEN_ELEVATION>() as u32,
             &mut ret_len,
         )
         .is_ok();
-        let _ = CloseHandle(token);
         ok && elevation.TokenIsElevated != 0
     }
 }
@@ -74,13 +140,31 @@ fn get_default_gateway() -> Option<String> {
         if size == 0 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
-        let ret = GetIpForwardTable(Some(buf.as_mut_ptr() as *mut MIB_IPFORWARDTABLE), &mut size, false);
+
+        let mut buf = aligned_u64_buf(size as usize + 512);
+        let mut ret = ERROR_INSUFFICIENT_BUFFER.0;
+        for _ in 0..MAX_FFI_RETRIES {
+            let mut cap = (buf.len() * size_of::<u64>()) as u32;
+            ret = GetIpForwardTable(
+                Some(buf.as_mut_ptr() as *mut MIB_IPFORWARDTABLE),
+                &mut cap,
+                false,
+            );
+            if ret == NO_ERROR.0 {
+                break;
+            }
+            if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                buf = aligned_u64_buf(cap as usize + 512);
+            } else {
+                return None;
+            }
+        }
         if ret != NO_ERROR.0 {
             return None;
         }
-        let table = &*(buf.as_ptr() as *const MIB_IPFORWARDTABLE);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+
+        let rows: Vec<MIB_IPFORWARDROW> =
+            read_win32_table_rows(&buf, offset_of!(MIB_IPFORWARDTABLE, table));
         let mut best_metric = u32::MAX;
         let mut best_gw: Option<String> = None;
 
@@ -100,7 +184,6 @@ fn get_default_gateway() -> Option<String> {
 pub fn sample_interface_counters() -> InterfaceCounters {
     unsafe {
         let mut best_idx = 0u32;
-        // 8.8.8.8 in network byte order
         let dest_google = u32::from_ne_bytes([8, 8, 8, 8]);
         let has_best = GetBestInterface(dest_google, &mut best_idx) == NO_ERROR.0;
 
@@ -112,9 +195,12 @@ pub fn sample_interface_counters() -> InterfaceCounters {
                 total_tx_bytes: 0,
             };
         }
+        let _guard = OwnedIfTable2(table_ptr);
 
-        let table = &*table_ptr;
-        let rows = std::slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize);
+        let num_entries = (*table_ptr).NumEntries as usize;
+        let table_base = (table_ptr as *const u8).add(offset_of!(MIB_IF_TABLE2, Table))
+            as *const windows::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2;
+        let rows = std::slice::from_raw_parts(table_base, num_entries);
 
         let mut chosen_name = "Network".to_string();
         let mut rx_total = 0u64;
@@ -122,11 +208,7 @@ pub fn sample_interface_counters() -> InterfaceCounters {
         let mut matched_best = false;
 
         for row in rows {
-            if row.OperStatus != IfOperStatusUp {
-                continue;
-            }
-            // Skip software loopback (24)
-            if row.Type == 24 {
+            if row.OperStatus != IfOperStatusUp || row.Type == 24 {
                 continue;
             }
             if has_best && row.InterfaceIndex == best_idx {
@@ -143,14 +225,14 @@ pub fn sample_interface_counters() -> InterfaceCounters {
         }
 
         if !matched_best {
-            // Fallback: pick active hardware interface with highest traffic
+            // Fallback: pick active non-loopback interface (including VPN/tunnel) with highest traffic
             let mut best_octets = 0u64;
             for row in rows {
                 if row.OperStatus != IfOperStatusUp || row.Type == 24 {
                     continue;
                 }
-                let is_hw = (row.InterfaceAndOperStatusFlags._bitfield & 1) != 0;
-                if !is_hw {
+                let is_filter = (row.InterfaceAndOperStatusFlags._bitfield & 2) != 0;
+                if is_filter {
                     continue;
                 }
                 let total = row.InOctets.saturating_add(row.OutOctets);
@@ -167,8 +249,6 @@ pub fn sample_interface_counters() -> InterfaceCounters {
             }
         }
 
-        FreeMibTable(table_ptr as *const c_void);
-
         InterfaceCounters {
             interface_name: chosen_name,
             total_rx_bytes: rx_total,
@@ -180,8 +260,18 @@ pub fn sample_interface_counters() -> InterfaceCounters {
 pub fn sample_sockets() -> Vec<RawSocket> {
     let mut sockets = Vec::new();
     collect_tcp_v4(&mut sockets);
-    collect_udp_v4(&mut sockets);
+    collect_tcp_v6(&mut sockets);
     sockets
+}
+
+fn map_win_tcp_state(dw_state: u32) -> Option<ConnectionState> {
+    match dw_state {
+        3 => Some(ConnectionState::SynSent),
+        5 => Some(ConnectionState::Established),
+        8 => Some(ConnectionState::CloseWait),
+        11 => Some(ConnectionState::TimeWait),
+        _ => None,
+    }
 }
 
 fn collect_tcp_v4(out: &mut Vec<RawSocket>) {
@@ -199,20 +289,10 @@ fn collect_tcp_v4(out: &mut Vec<RawSocket>) {
             return;
         }
 
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut cap = buf.len() as u32;
-        let mut ret = GetExtendedTcpTable(
-            Some(buf.as_mut_ptr() as *mut c_void),
-            &mut cap,
-            false,
-            AF_INET.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-
-        if ret == ERROR_INSUFFICIENT_BUFFER.0 {
-            buf.resize(cap as usize + 1024, 0);
-            cap = buf.len() as u32;
+        let mut buf = aligned_u64_buf(size as usize + 1024);
+        let mut ret = ERROR_INSUFFICIENT_BUFFER.0;
+        for _ in 0..MAX_FFI_RETRIES {
+            let mut cap = (buf.len() * size_of::<u64>()) as u32;
             ret = GetExtendedTcpTable(
                 Some(buf.as_mut_ptr() as *mut c_void),
                 &mut cap,
@@ -221,27 +301,27 @@ fn collect_tcp_v4(out: &mut Vec<RawSocket>) {
                 TCP_TABLE_OWNER_PID_ALL,
                 0,
             );
+            if ret == NO_ERROR.0 {
+                break;
+            }
+            if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                buf = aligned_u64_buf(cap as usize + 1024);
+            } else {
+                return;
+            }
         }
-
         if ret != NO_ERROR.0 {
             return;
         }
 
-        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        let rows: Vec<MIB_TCPROW_OWNER_PID> =
+            read_win32_table_rows(&buf, offset_of!(MIB_TCPTABLE_OWNER_PID, table));
 
         for row in rows {
-            let state = match row.dwState {
-                2 => ConnectionState::Listen,
-                3 => ConnectionState::SynSent,
-                5 => ConnectionState::Established,
-                8 => ConnectionState::CloseWait,
-                11 => ConnectionState::TimeWait,
-                _ => continue,
+            let Some(state) = map_win_tcp_state(row.dwState) else {
+                continue;
             };
-
-            // Skip LISTEN / unspecified remote endpoints to keep Network Map focused on active flows
-            if state == ConnectionState::Listen || row.dwRemoteAddr == 0 {
+            if row.dwRemoteAddr == 0 {
                 continue;
             }
 
@@ -270,59 +350,89 @@ fn collect_tcp_v4(out: &mut Vec<RawSocket>) {
     }
 }
 
-fn collect_udp_v4(out: &mut Vec<RawSocket>) {
+fn collect_tcp_v6(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size = 0u32;
-        let _ = GetExtendedUdpTable(
+        let _ = GetExtendedTcpTable(
             None,
             &mut size,
             false,
-            AF_INET.0 as u32,
-            UDP_TABLE_OWNER_PID,
+            AF_INET6.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
             0,
         );
         if size == 0 {
             return;
         }
 
-        let mut buf = vec![0u8; size as usize + 512];
-        let mut cap = buf.len() as u32;
-        let ret = GetExtendedUdpTable(
-            Some(buf.as_mut_ptr() as *mut c_void),
-            &mut cap,
-            false,
-            AF_INET.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-
+        let mut buf = aligned_u64_buf(size as usize + 1024);
+        let mut ret = ERROR_INSUFFICIENT_BUFFER.0;
+        for _ in 0..MAX_FFI_RETRIES {
+            let mut cap = (buf.len() * size_of::<u64>()) as u32;
+            ret = GetExtendedTcpTable(
+                Some(buf.as_mut_ptr() as *mut c_void),
+                &mut cap,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if ret == NO_ERROR.0 {
+                break;
+            }
+            if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                buf = aligned_u64_buf(cap as usize + 1024);
+            } else {
+                return;
+            }
+        }
         if ret != NO_ERROR.0 {
             return;
         }
 
-        let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        let mut seen_pids = HashSet::new();
+        let rows: Vec<MIB_TCP6ROW_OWNER_PID> =
+            read_win32_table_rows(&buf, offset_of!(MIB_TCP6TABLE_OWNER_PID, table));
 
-        // Surface notable QUIC / DNS UDP sockets tied to gateway when non-loopback
-        let gw = get_default_gateway().unwrap_or_else(|| "192.168.1.1".to_string());
         for row in rows {
-            if row.dwOwningPid == 0 || !seen_pids.insert(row.dwOwningPid) {
+            let Some(state) = map_win_tcp_state(row.dwState) else {
+                continue;
+            };
+
+            let local_v6 = Ipv6Addr::from(row.ucLocalAddr);
+            let remote_v6 = Ipv6Addr::from(row.ucRemoteAddr);
+            if remote_v6.is_loopback() || remote_v6.is_unspecified() {
                 continue;
             }
+
             let local_port = u16::from_be(row.dwLocalPort as u16);
-            if local_port == 5353 || local_port == 1900 {
-                let local_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
-                out.push(RawSocket {
-                    pid: row.dwOwningPid,
-                    protocol: TransportProtocol::Udp,
-                    local_ip: local_ip.to_string(),
-                    local_port,
-                    remote_ip: gw.clone(),
-                    remote_port: local_port,
-                    state: ConnectionState::UdpActive,
-                });
+            let remote_port = u16::from_be(row.dwRemotePort as u16);
+            if remote_port == 0 {
+                continue;
             }
+
+            let local_ip = match local_v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => local_v6.to_string(),
+            };
+            let remote_ip = match remote_v6.to_ipv4_mapped() {
+                Some(v4) => {
+                    if v4.is_loopback() || v4.is_unspecified() {
+                        continue;
+                    }
+                    v4.to_string()
+                }
+                None => remote_v6.to_string(),
+            };
+
+            out.push(RawSocket {
+                pid: row.dwOwningPid,
+                protocol: TransportProtocol::Tcp,
+                local_ip,
+                local_port,
+                remote_ip,
+                remote_port,
+                state,
+            });
         }
     }
 }
@@ -335,8 +445,8 @@ pub fn sample_processes(pids: &HashSet<u32>) -> HashMap<u32, RawProcessInfo> {
                 pid,
                 RawProcessInfo {
                     pid,
-                    process_name: "System".to_string(),
-                    exe_path: "C:\\Windows\\System32\\ntoskrnl.exe".to_string(),
+                    process_name: "system-socket".to_string(),
+                    exe_path: "Windows Kernel / System".to_string(),
                     io_read_bytes: 0,
                     io_write_bytes: 0,
                 },
@@ -345,24 +455,27 @@ pub fn sample_processes(pids: &HashSet<u32>) -> HashMap<u32, RawProcessInfo> {
         }
 
         unsafe {
-            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            let Ok(raw_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                // Group inaccessible/PPL/elevated processes cleanly instead of per-PID alert spam
                 map.insert(
                     pid,
                     RawProcessInfo {
                         pid,
-                        process_name: format!("pid-{}.exe", pid),
-                        exe_path: format!("PID {}", pid),
+                        process_name: "protected-process".to_string(),
+                        exe_path: "Proceso protegido del sistema (ejecuta como Administrador para inspeccionar)"
+                            .to_string(),
                         io_read_bytes: 0,
                         io_write_bytes: 0,
                     },
                 );
                 continue;
             };
+            let handle = OwnedHandle(raw_handle);
 
             let mut path_buf = [0u16; 1024];
             let mut len = path_buf.len() as u32;
             let exe_path = if QueryFullProcessImageNameW(
-                handle,
+                handle.0,
                 PROCESS_NAME_WIN32,
                 PWSTR(path_buf.as_mut_ptr()),
                 &mut len,
@@ -371,24 +484,22 @@ pub fn sample_processes(pids: &HashSet<u32>) -> HashMap<u32, RawProcessInfo> {
             {
                 String::from_utf16_lossy(&path_buf[..len as usize])
             } else {
-                format!("PID {}", pid)
+                "Proceso protegido del sistema".to_string()
             };
 
             let process_name = exe_path
                 .rsplit('\\')
                 .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown.exe")
+                .filter(|s| !s.is_empty() && !s.contains(' '))
+                .unwrap_or("protected-process")
                 .to_string();
 
             let mut io = IO_COUNTERS::default();
-            let (io_read, io_write) = if GetProcessIoCounters(handle, &mut io).is_ok() {
+            let (io_read, io_write) = if GetProcessIoCounters(handle.0, &mut io).is_ok() {
                 (io.ReadTransferCount, io.WriteTransferCount)
             } else {
                 (0, 0)
             };
-
-            let _ = CloseHandle(handle);
 
             map.insert(
                 pid,
@@ -415,22 +526,32 @@ pub fn list_lan_devices(gateway_ip: &str, now_ms: u64) -> Vec<LanDeviceNode> {
         if size == 0 {
             return devices;
         }
-        let mut buf = vec![0u8; size as usize + 512];
-        let mut cap = buf.len() as u32;
-        let ret = GetIpNetTable(
-            Some(buf.as_mut_ptr() as *mut MIB_IPNETTABLE),
-            &mut cap,
-            false,
-        );
+        let mut buf = aligned_u64_buf(size as usize + 512);
+        let mut ret = ERROR_INSUFFICIENT_BUFFER.0;
+        for _ in 0..MAX_FFI_RETRIES {
+            let mut cap = (buf.len() * size_of::<u64>()) as u32;
+            ret = GetIpNetTable(
+                Some(buf.as_mut_ptr() as *mut MIB_IPNETTABLE),
+                &mut cap,
+                false,
+            );
+            if ret == NO_ERROR.0 {
+                break;
+            }
+            if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                buf = aligned_u64_buf(cap as usize + 512);
+            } else {
+                return devices;
+            }
+        }
         if ret != NO_ERROR.0 {
             return devices;
         }
 
-        let table = &*(buf.as_ptr() as *const MIB_IPNETTABLE);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        let rows: Vec<MIB_IPNETROW> =
+            read_win32_table_rows(&buf, offset_of!(MIB_IPNETTABLE, table));
 
         for row in rows {
-            // 3 = Dynamic, 4 = Static
             let row_type = row.Anonymous.dwType;
             if row_type != 3 && row_type != 4 {
                 continue;
@@ -491,21 +612,39 @@ pub fn list_lan_devices(gateway_ip: &str, now_ms: u64) -> Vec<LanDeviceNode> {
 }
 
 pub async fn scan_lan_now() -> Result<LanScanResult, String> {
+    if LAN_SCAN_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(LanScanResult {
+            discovered_count: 0,
+            duration_ms: 0,
+        });
+    }
+
     let start = std::time::Instant::now();
     let gw = get_default_gateway().unwrap_or_else(|| "192.168.1.1".to_string());
+    let local_ip = detect_local_ip_fallback();
 
-    // Gentle non-blocking subnet probe on /24 to refresh Windows ARP cache
     if let Ok(gw_ip) = gw.parse::<Ipv4Addr>() {
         let [a, b, c, _] = gw_ip.octets();
+        let sem = Arc::new(tokio::sync::Semaphore::new(32));
         let mut handles = Vec::new();
-        for host in 1u8..=40u8 {
-            let addr = format!("{}.{}.{}.{}:80", a, b, c, host);
+        for host in 1u8..=254u8 {
+            let candidate = format!("{}.{}.{}.{}", a, b, c, host);
+            if candidate == local_ip {
+                continue;
+            }
+            let addr = format!("{}:80", candidate);
+            let permit_sem = sem.clone();
             handles.push(tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(120),
-                    tokio::net::TcpStream::connect(addr),
-                )
-                .await;
+                if let Ok(_permit) = permit_sem.acquire_owned().await {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await;
+                }
             }));
         }
         for h in handles {
@@ -514,15 +653,90 @@ pub async fn scan_lan_now() -> Result<LanScanResult, String> {
     }
 
     let now = crate::commands::now_ms();
-    let devices = list_lan_devices(&gw, now);
+    let devices = tokio::task::spawn_blocking(move || list_lan_devices(&gw, now))
+        .await
+        .unwrap_or_default();
+    LAN_SCAN_ACTIVE.store(false, Ordering::SeqCst);
+
     Ok(LanScanResult {
         discovered_count: devices.len() as u32,
         duration_ms: start.elapsed().as_millis() as u64,
     })
 }
 
+/// Resolves trusted `%SystemRoot%\System32\netsh.exe` explicitly (prevents CWE-426 PATH hijacking).
+fn trusted_netsh_path() -> Option<PathBuf> {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let candidate = PathBuf::from(sys_root).join("System32").join("netsh.exe");
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Validates a local Windows drive-letter executable path (rejects UNC, device paths, critical OS binaries, and self).
+fn validate_local_exe_path(exe_path: &str) -> Result<String, String> {
+    let trimmed = exe_path.trim();
+    if trimmed.len() < 4 {
+        return Err("Ruta de ejecutable inválida.".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err(
+            "Solo se permiten rutas locales con letra de unidad (ej. C:\\...); se rechazan rutas UNC o relativas."
+                .to_string(),
+        );
+    }
+    if trimmed.starts_with("\\\\") || trimmed.contains('%') || trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return Err("Ruta de ejecutable contiene caracteres o variables no permitidas.".to_string());
+    }
+
+    let lower = trimmed.to_lowercase();
+    let file_name = lower.rsplit('\\').next().unwrap_or("");
+    const PROTECTED_BINARIES: &[&str] = &[
+        "ntoskrnl.exe",
+        "lsass.exe",
+        "csrss.exe",
+        "services.exe",
+        "wininit.exe",
+        "smss.exe",
+        "svchost.exe",
+        "system",
+    ];
+    if PROTECTED_BINARIES.contains(&file_name) {
+        return Err(format!(
+            "Por seguridad, NetPulse no permite bloquear binarios críticos de Windows ({}).",
+            file_name
+        ));
+    }
+
+    if let Ok(self_exe) = std::env::current_exe() {
+        if self_exe.to_string_lossy().to_lowercase() == lower {
+            return Err("No puedes bloquear el propio ejecutable de NetPulse.".to_string());
+        }
+    }
+
+    let path_obj = Path::new(trimmed);
+    if !path_obj.is_file() {
+        return Err(format!("No se encontró el ejecutable local en disco: {}", trimmed));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Deterministic 64-bit FNV-1a hex digest to avoid rule-name collisions in Windows Firewall.
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.to_lowercase().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
 pub async fn apply_app_policy(
-    app_id: &str,
+    _app_id: &str,
     exe_path: &str,
     policy: FirewallPolicy,
 ) -> Result<PolicyResult, String> {
@@ -534,73 +748,99 @@ pub async fn apply_app_policy(
         });
     }
 
-    let trimmed_exe = exe_path.trim();
-    if trimmed_exe.is_empty()
-        || trimmed_exe.chars().any(|c| c.is_control() || matches!(c, '"' | '|' | '&' | ';' | '='))
-    {
-        return Ok(PolicyResult {
-            success: false,
-            message: "Ruta de ejecutable inválida o con caracteres no permitidos.".to_string(),
-        });
-    }
-    let path_obj = std::path::Path::new(trimmed_exe);
-    if !path_obj.is_absolute() || !path_obj.is_file() {
-        return Ok(PolicyResult {
-            success: false,
-            message: format!("No se encontró el ejecutable en disco: {}", trimmed_exe),
-        });
-    }
+    let exe_owned = exe_path.to_string();
 
-    let rule_name = format!("NetPulse_Block_{}", sanitize_rule_name(app_id));
-    let exe = trimmed_exe.to_string();
+    tokio::task::spawn_blocking(move || {
+        let Some(netsh) = trusted_netsh_path() else {
+            return PolicyResult {
+                success: false,
+                message: "No se encontró %SystemRoot%\\System32\\netsh.exe.".to_string(),
+            };
+        };
 
-    tokio::task::spawn_blocking(move || match policy {
-        FirewallPolicy::Block => {
-            // Remove existing duplicate rule if any
-            let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name)]);
-            let out_ok = run_netsh(&[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &format!("name={}", rule_name),
-                "dir=out",
-                "action=block",
-                &format!("program={}", exe),
-                "enable=yes",
-            ]);
-            let in_ok = run_netsh(&[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &format!("name={}", rule_name),
-                "dir=in",
-                "action=block",
-                &format!("program={}", exe),
-                "enable=yes",
-            ]);
-            if out_ok && in_ok {
+        let validated_exe = match validate_local_exe_path(&exe_owned) {
+            Ok(p) => p,
+            Err(msg) => return PolicyResult { success: false, message: msg },
+        };
+
+        let hash = fnv1a_hex(&validated_exe);
+        let rule_out = format!("NetPulse_Block_App_{}_OUT", hash);
+        let rule_in = format!("NetPulse_Block_App_{}_IN", hash);
+
+        match policy {
+            FirewallPolicy::Block => {
+                let _ = delete_rule_if_present(&netsh, &rule_out);
+                let _ = delete_rule_if_present(&netsh, &rule_in);
+
+                let out_ok = run_netsh(
+                    &netsh,
+                    &[
+                        "advfirewall",
+                        "firewall",
+                        "add",
+                        "rule",
+                        &format!("name={}", rule_out),
+                        "dir=out",
+                        "action=block",
+                        &format!("program={}", validated_exe),
+                        "enable=yes",
+                    ],
+                );
+                if !out_ok {
+                    return PolicyResult {
+                        success: false,
+                        message: format!(
+                            "Error al crear regla saliente en Windows Firewall para {}",
+                            validated_exe
+                        ),
+                    };
+                }
+
+                let in_ok = run_netsh(
+                    &netsh,
+                    &[
+                        "advfirewall",
+                        "firewall",
+                        "add",
+                        "rule",
+                        &format!("name={}", rule_in),
+                        "dir=in",
+                        "action=block",
+                        &format!("program={}", validated_exe),
+                        "enable=yes",
+                    ],
+                );
+                if !in_ok {
+                    // Roll back outbound rule so firewall & UI never desync!
+                    let _ = delete_rule_if_present(&netsh, &rule_out);
+                    return PolicyResult {
+                        success: false,
+                        message: format!(
+                            "Error al crear regla entrante (se revirtió el bloqueo) para {}",
+                            validated_exe
+                        ),
+                    };
+                }
+
                 PolicyResult {
                     success: true,
-                    message: format!("Windows Firewall: bloqueado {}", exe),
-                }
-            } else {
-                PolicyResult {
-                    success: false,
-                    message: format!("No se pudo crear la regla en Windows Firewall para {}", exe),
+                    message: format!("Windows Firewall: bloqueado {}", validated_exe),
                 }
             }
-        }
-        FirewallPolicy::Allow => {
-            let ok = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name)]);
-            PolicyResult {
-                success: ok,
-                message: if ok {
-                    format!("Windows Firewall: regla eliminada para {}", exe)
-                } else {
-                    format!("No había regla activa para {} en Windows Firewall", exe)
-                },
+            FirewallPolicy::Allow => {
+                let ok_out = delete_rule_if_present(&netsh, &rule_out);
+                let ok_in = delete_rule_if_present(&netsh, &rule_in);
+                PolicyResult {
+                    success: ok_out && ok_in,
+                    message: if ok_out && ok_in {
+                        format!("Windows Firewall: tráfico permitido nuevamente para {}", validated_exe)
+                    } else {
+                        format!(
+                            "Error al eliminar una regla de Windows Firewall para {}",
+                            validated_exe
+                        )
+                    },
+                }
             }
         }
     })
@@ -617,7 +857,7 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
         });
     }
 
-    let parsed: std::net::IpAddr = match ip.trim().parse() {
+    let parsed: IpAddr = match ip.trim().parse() {
         Ok(addr) => addr,
         Err(_) => {
             return Ok(PolicyResult {
@@ -635,45 +875,82 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
     }
 
     let ip_owned = parsed.to_string();
-    let rule_name = format!("NetPulse_Block_IP_{}", sanitize_rule_name(&ip_owned));
+    let hash = fnv1a_hex(&ip_owned);
+    let rule_out = format!("NetPulse_Block_IP_{}_OUT", hash);
+    let rule_in = format!("NetPulse_Block_IP_{}_IN", hash);
 
     tokio::task::spawn_blocking(move || {
-        let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name)]);
+        let Some(netsh) = trusted_netsh_path() else {
+            return PolicyResult {
+                success: false,
+                message: "No se encontró %SystemRoot%\\System32\\netsh.exe.".to_string(),
+            };
+        };
+
         if blocked {
-            let out_ok = run_netsh(&[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &format!("name={}", rule_name),
-                "dir=out",
-                "action=block",
-                &format!("remoteip={}", ip_owned),
-                "enable=yes",
-            ]);
-            let in_ok = run_netsh(&[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &format!("name={}", rule_name),
-                "dir=in",
-                "action=block",
-                &format!("remoteip={}", ip_owned),
-                "enable=yes",
-            ]);
-            PolicyResult {
-                success: out_ok && in_ok,
-                message: if out_ok && in_ok {
-                    format!("Windows Firewall: tráfico bloqueado hacia {}", ip_owned)
-                } else {
-                    format!("Error al bloquear IP {} en Windows Firewall", ip_owned)
-                },
+            let _ = delete_rule_if_present(&netsh, &rule_out);
+            let _ = delete_rule_if_present(&netsh, &rule_in);
+
+            let out_ok = run_netsh(
+                &netsh,
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &format!("name={}", rule_out),
+                    "dir=out",
+                    "action=block",
+                    &format!("remoteip={}", ip_owned),
+                    "enable=yes",
+                ],
+            );
+            if !out_ok {
+                return PolicyResult {
+                    success: false,
+                    message: format!("Error al bloquear salida hacia {} en Windows Firewall", ip_owned),
+                };
             }
-        } else {
+
+            let in_ok = run_netsh(
+                &netsh,
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &format!("name={}", rule_in),
+                    "dir=in",
+                    "action=block",
+                    &format!("remoteip={}", ip_owned),
+                    "enable=yes",
+                ],
+            );
+            if !in_ok {
+                let _ = delete_rule_if_present(&netsh, &rule_out);
+                return PolicyResult {
+                    success: false,
+                    message: format!(
+                        "Error al bloquear entrada desde {} (se revirtió la regla saliente)",
+                        ip_owned
+                    ),
+                };
+            }
+
             PolicyResult {
                 success: true,
-                message: format!("Windows Firewall: tráfico restaurado para {}", ip_owned),
+                message: format!("Windows Firewall: tráfico bloqueado hacia {}", ip_owned),
+            }
+        } else {
+            let ok_out = delete_rule_if_present(&netsh, &rule_out);
+            let ok_in = delete_rule_if_present(&netsh, &rule_in);
+            PolicyResult {
+                success: ok_out && ok_in,
+                message: if ok_out && ok_in {
+                    format!("Windows Firewall: tráfico restaurado para {}", ip_owned)
+                } else {
+                    format!("Error al desbloquear {} en Windows Firewall", ip_owned)
+                },
             }
         }
     })
@@ -681,17 +958,26 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
     .map_err(|e| e.to_string())
 }
 
-fn run_netsh(args: &[&str]) -> bool {
-    Command::new("netsh")
+fn rule_exists(netsh: &Path, rule_name: &str) -> bool {
+    run_netsh(netsh, &["advfirewall", "firewall", "show", "rule", &format!("name={}", rule_name)])
+}
+
+fn delete_rule_if_present(netsh: &Path, rule_name: &str) -> bool {
+    if !rule_exists(netsh, rule_name) {
+        return true;
+    }
+    let deleted = run_netsh(
+        netsh,
+        &["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name)],
+    );
+    deleted && !rule_exists(netsh, rule_name)
+}
+
+fn run_netsh(netsh: &Path, args: &[&str]) -> bool {
+    Command::new(netsh)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
-}
-
-fn sanitize_rule_name(raw: &str) -> String {
-    raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
-        .collect()
 }

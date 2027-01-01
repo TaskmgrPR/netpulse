@@ -4,6 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+static LAN_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 use crate::collectors::oui;
 use crate::collectors::types::{
@@ -356,22 +360,41 @@ pub fn list_lan_devices(gateway_ip: &str, now_ms: u64) -> Vec<LanDeviceNode> {
 }
 
 pub async fn scan_lan_now() -> Result<LanScanResult, String> {
+    if LAN_SCAN_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(LanScanResult {
+            discovered_count: 0,
+            duration_ms: 0,
+        });
+    }
+
     let start = std::time::Instant::now();
     let gw = get_default_route()
         .map(|(_, g)| g)
         .unwrap_or_else(|| "192.168.1.1".to_string());
+    let local_ip = detect_local_ip_fallback();
 
     if let Ok(gw_ip) = gw.parse::<Ipv4Addr>() {
         let [a, b, c, _] = gw_ip.octets();
+        let sem = Arc::new(tokio::sync::Semaphore::new(32));
         let mut handles = Vec::new();
-        for host in 1u8..=40u8 {
-            let addr = format!("{}.{}.{}.{}:80", a, b, c, host);
+        for host in 1u8..=254u8 {
+            let candidate = format!("{}.{}.{}.{}", a, b, c, host);
+            if candidate == local_ip {
+                continue;
+            }
+            let addr = format!("{}:80", candidate);
+            let permit_sem = sem.clone();
             handles.push(tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(120),
-                    tokio::net::TcpStream::connect(addr),
-                )
-                .await;
+                if let Ok(_permit) = permit_sem.acquire_owned().await {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await;
+                }
             }));
         }
         for h in handles {
@@ -380,7 +403,11 @@ pub async fn scan_lan_now() -> Result<LanScanResult, String> {
     }
 
     let now = crate::commands::now_ms();
-    let devices = list_lan_devices(&gw, now);
+    let devices = tokio::task::spawn_blocking(move || list_lan_devices(&gw, now))
+        .await
+        .unwrap_or_default();
+    LAN_SCAN_ACTIVE.store(false, Ordering::SeqCst);
+
     Ok(LanScanResult {
         discovered_count: devices.len() as u32,
         duration_ms: start.elapsed().as_millis() as u64,

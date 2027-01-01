@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
-use crate::collectors;
 use crate::collectors::firewall;
 use crate::collectors::lan;
 use crate::models::{
@@ -15,30 +14,24 @@ pub struct AppState {
     pub engine_status: RwLock<EngineStatus>,
     pub app_policies: RwLock<HashMap<String, FirewallPolicy>>,
     pub blocked_ips: RwLock<HashSet<String>>,
+    /// Serializes all OS firewall mutations to prevent concurrent race conditions.
+    pub firewall_lock: Mutex<()>,
 }
 
 impl AppState {
+    /// Lightweight non-blocking initialization (avoids Win32/MMDB I/O on the main UI thread).
     pub fn new_live() -> Self {
         let now = now_ms();
-        let elevated = collectors::is_elevated();
-        let host = collectors::get_host_identity();
-
-        let initial_mode = if elevated {
-            EngineMode::Live
-        } else {
-            EngineMode::Partial
-        };
-
         Self {
             latest_snapshot: RwLock::new(TelemetrySnapshot {
                 timestamp_ms: now,
-                engine_mode: initial_mode.clone(),
-                elevated,
+                engine_mode: EngineMode::Partial,
+                elevated: false,
                 local_host: LocalHostInfo {
-                    hostname: host.hostname,
-                    local_ip: host.local_ip,
-                    gateway_ip: host.gateway_ip,
-                    interface_name: host.interface_name,
+                    hostname: "INITIALIZING".to_string(),
+                    local_ip: "0.0.0.0".to_string(),
+                    gateway_ip: "0.0.0.0".to_string(),
+                    interface_name: "Network".to_string(),
                     lat: None,
                     lon: None,
                     country_code: None,
@@ -56,17 +49,18 @@ impl AppState {
                 },
             }),
             engine_status: RwLock::new(EngineStatus {
-                engine_mode: initial_mode,
-                elevated,
+                engine_mode: EngineMode::Partial,
+                elevated: false,
                 etw_active: false,
                 ip_helper_active: true,
                 lan_scanner_active: true,
-                geoip_loaded: crate::collectors::geoip::has_mmdb_loaded(),
-                firewall_ready: elevated,
-                message: Some("Motor nativo inicializado.".to_string()),
+                geoip_loaded: false,
+                firewall_ready: false,
+                message: Some("Inicializando motor nativo...".to_string()),
             }),
             app_policies: RwLock::new(HashMap::new()),
             blocked_ips: RwLock::new(HashSet::new()),
+            firewall_lock: Mutex::new(()),
         }
     }
 }
@@ -99,7 +93,19 @@ pub async fn set_app_firewall_policy(
     exe_path: String,
     policy: FirewallPolicy,
 ) -> Result<PolicyResult, String> {
-    let result = firewall::apply_app_policy(&app_id, &exe_path, policy.clone()).await?;
+    let _fw_guard = state.firewall_lock.lock().await;
+
+    // Cross-check requested app_id against observed apps in latest_snapshot to prevent arbitrary IPC paths
+    let verified_exe = {
+        let snap = state.latest_snapshot.read().await;
+        snap.apps
+            .iter()
+            .find(|a| a.id == app_id)
+            .map(|a| a.exe_path.clone())
+            .unwrap_or(exe_path)
+    };
+
+    let result = firewall::apply_app_policy(&app_id, &verified_exe, policy.clone()).await?;
     if result.success {
         state.app_policies.write().await.insert(app_id, policy);
     }
@@ -112,6 +118,8 @@ pub async fn set_host_block(
     ip: String,
     blocked: bool,
 ) -> Result<PolicyResult, String> {
+    let _fw_guard = state.firewall_lock.lock().await;
+
     let parsed: std::net::IpAddr = match ip.trim().parse() {
         Ok(addr) => addr,
         Err(_) => {

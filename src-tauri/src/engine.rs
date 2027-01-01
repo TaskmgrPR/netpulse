@@ -4,6 +4,7 @@
 //! async GeoIP/rDNS enrichment, firewall state, and real-time alert generation.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use crate::collectors;
 use crate::collectors::geoip;
@@ -18,8 +19,10 @@ pub struct TelemetryEngine {
     tick_count: u64,
     elevated: bool,
     host_identity: collectors::types::HostIdentity,
+    prev_nic_name: Option<String>,
     prev_nic_rx: Option<u64>,
     prev_nic_tx: Option<u64>,
+    last_tick_instant: Option<Instant>,
     prev_pid_io: HashMap<u32, (u64, u64)>,
     session_rx: u64,
     session_tx: u64,
@@ -41,8 +44,10 @@ impl TelemetryEngine {
             tick_count: 0,
             elevated,
             host_identity,
+            prev_nic_name: None,
             prev_nic_rx: None,
             prev_nic_tx: None,
+            last_tick_instant: None,
             prev_pid_io: HashMap::new(),
             session_rx: 0,
             session_tx: 0,
@@ -89,20 +94,38 @@ impl TelemetryEngine {
         self.tick_count += 1;
         let mut alerts = Vec::new();
 
-        // 1. Sample real NIC counters -> exact live system rxBps / txBps
+        // 1. Sample real NIC counters with interface-switch reset & real elapsed dt (prevents sleep/switch spikes)
+        let now_instant = Instant::now();
         let nic = collectors::sample_interface_counters();
         if !nic.interface_name.is_empty() && nic.interface_name != "Network" {
             self.host_identity.interface_name = nic.interface_name.clone();
         }
-        let (total_rx_bps, total_tx_bps) = match (self.prev_nic_rx, self.prev_nic_tx) {
-            (Some(prx), Some(ptx)) => (
-                nic.total_rx_bytes.saturating_sub(prx),
-                nic.total_tx_bytes.saturating_sub(ptx),
-            ),
-            _ => (0, 0),
+        let iface_switched = self.prev_nic_name.as_deref() != Some(nic.interface_name.as_str());
+        let dt_secs = self
+            .last_tick_instant
+            .map(|prev| now_instant.duration_since(prev).as_secs_f64())
+            .unwrap_or(1.0);
+        let resumed_from_sleep = dt_secs > 5.0 || dt_secs < 0.05;
+
+        let (total_rx_bps, total_tx_bps) = if iface_switched || resumed_from_sleep {
+            (0, 0)
+        } else {
+            match (self.prev_nic_rx, self.prev_nic_tx) {
+                (Some(prx), Some(ptx)) => {
+                    let drx = nic.total_rx_bytes.saturating_sub(prx);
+                    let dtx = nic.total_tx_bytes.saturating_sub(ptx);
+                    (
+                        ((drx as f64) / dt_secs) as u64,
+                        ((dtx as f64) / dt_secs) as u64,
+                    )
+                }
+                _ => (0, 0),
+            }
         };
+        self.prev_nic_name = Some(nic.interface_name);
         self.prev_nic_rx = Some(nic.total_rx_bytes);
         self.prev_nic_tx = Some(nic.total_tx_bytes);
+        self.last_tick_instant = Some(now_instant);
         self.session_rx = self.session_rx.saturating_add(total_rx_bps);
         self.session_tx = self.session_tx.saturating_add(total_tx_bps);
 
@@ -140,8 +163,9 @@ impl TelemetryEngine {
         let pids: HashSet<u32> = raw_sockets.iter().map(|s| s.pid).collect();
         let proc_map = collectors::sample_processes(&pids);
 
-        // Compute per-PID IO deltas to weight real NIC bandwidth realistically across active apps
+        // Compute per-PID IO deltas and prune exited PIDs to keep memory bounded
         let mut pid_io_delta: HashMap<u32, (u64, u64)> = HashMap::new();
+        self.prev_pid_io.retain(|pid, _| pids.contains(pid));
         for (&pid, info) in &proc_map {
             let prev = self.prev_pid_io.get(&pid).copied();
             let delta = match prev {
@@ -287,11 +311,15 @@ impl TelemetryEngine {
                 weight_tx: 0.0,
                 conn_count: 0,
             });
-            entry.pids.insert(sock.pid);
+            let is_new_pid = entry.pids.insert(sock.pid);
             entry.conn_count += 1;
             if !edge_blocked {
-                entry.weight_rx += state_boost + (dr as f64).ln_1p() * 0.6;
-                entry.weight_tx += state_boost + (dw as f64).ln_1p() * 0.6;
+                entry.weight_rx += state_boost;
+                entry.weight_tx += state_boost;
+                if is_new_pid {
+                    entry.weight_rx += (dr as f64).ln_1p() * 0.4;
+                    entry.weight_tx += (dw as f64).ln_1p() * 0.4;
+                }
             }
         }
 

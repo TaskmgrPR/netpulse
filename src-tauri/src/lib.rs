@@ -20,13 +20,19 @@ pub fn run() {
             let state = app_state.clone();
 
             tauri::async_runtime::spawn(async move {
-                let engine = Arc::new(Mutex::new(TelemetryEngine::new()));
-                if let Ok(eng) = engine.lock() {
+                // Initialize TelemetryEngine (Win32 /proc / MMDB) off the main UI thread
+                let Ok(engine) = tokio::task::spawn_blocking(TelemetryEngine::new).await else {
+                    return;
+                };
+                let initial_status = engine.engine_status();
+                {
                     let mut st = state.engine_status.write().await;
-                    *st = eng.engine_status();
+                    *st = initial_status;
                 }
 
+                let engine = Arc::new(Mutex::new(engine));
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+
                 loop {
                     interval.tick().await;
                     let policies = state.app_policies.read().await.clone();
@@ -34,7 +40,7 @@ pub fn run() {
                     let ts = now_ms();
                     let eng_ref = engine.clone();
 
-                    // Run synchronous OS socket /proc and Win32 sampling off Tokio's async worker pool
+                    // Run synchronous OS socket /proc and Win32 sampling on Tokio's blocking pool
                     let tick_result = tokio::task::spawn_blocking(move || {
                         let mut guard = eng_ref
                             .lock()

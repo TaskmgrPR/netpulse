@@ -15,7 +15,10 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
+
+const MAX_GEO_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct GeoIpInfo {
@@ -78,6 +81,7 @@ struct GeoCacheState {
 
 static MMDB_READERS: OnceLock<MmdbReaders> = OnceLock::new();
 static GEO_CACHE: OnceLock<Arc<Mutex<GeoCacheState>>> = OnceLock::new();
+static RDNS_WORKER_TX: OnceLock<SyncSender<String>> = OnceLock::new();
 
 fn candidate_geoip_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -145,14 +149,50 @@ pub fn has_mmdb_loaded() -> bool {
     readers().city.is_some()
 }
 
+fn rdns_sender() -> &'static SyncSender<String> {
+    RDNS_WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(128);
+        let c_clone = cache().clone();
+        std::thread::spawn(move || {
+            while let Ok(ip) = rx.recv() {
+                if let Ok(parsed_ip) = ip.parse::<IpAddr>() {
+                    if let Ok(host) = dns_lookup::lookup_addr(&parsed_ip) {
+                        if host != ip && !host.is_empty() {
+                            if let Ok(mut guard) = c_clone.lock() {
+                                if let Some(entry) = guard.entries.get_mut(&ip) {
+                                    entry.hostname = Some(host.clone());
+                                    if entry.org.is_none() {
+                                        if let Some(org) = infer_org_from_rdns(&host) {
+                                            entry.org = Some(org.to_string());
+                                            entry.reputation = infer_reputation(Some(org));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut guard) = c_clone.lock() {
+                    guard.rdns_in_flight.remove(&ip);
+                }
+            }
+        });
+        tx
+    })
+}
+
 /// Immediately resolves every IP 100% offline (local MaxMind MMDB if present, otherwise
-/// built-in offline IPv4 prefix/RIR database) and schedules non-blocking local rDNS.
+/// built-in offline IPv4/IPv6 prefix/RIR database) and schedules bounded non-blocking local rDNS.
 pub fn lookup_ips_offline(ips: &[String]) -> HashMap<String, GeoIpInfo> {
     let c = cache();
     let mut result = HashMap::new();
     let mut rdns_queue = Vec::new();
 
     if let Ok(mut guard) = c.lock() {
+        // Bound cache growth on long-running sessions
+        if guard.entries.len() > MAX_GEO_CACHE_ENTRIES {
+            guard.entries.clear();
+        }
         for ip in ips {
             if let Some(existing) = guard.entries.get(ip) {
                 result.insert(ip.clone(), existing.clone());
@@ -169,33 +209,14 @@ pub fn lookup_ips_offline(ips: &[String]) -> HashMap<String, GeoIpInfo> {
     }
 
     if !rdns_queue.is_empty() {
-        let c_clone = c.clone();
-        std::thread::spawn(move || {
-            for ip in &rdns_queue {
-                if let Ok(parsed_ip) = ip.parse::<IpAddr>() {
-                    if let Ok(host) = dns_lookup::lookup_addr(&parsed_ip) {
-                        if host != *ip && !host.is_empty() {
-                            if let Ok(mut guard) = c_clone.lock() {
-                                if let Some(entry) = guard.entries.get_mut(ip) {
-                                    entry.hostname = Some(host.clone());
-                                    if entry.org.is_none() {
-                                        if let Some(org) = infer_org_from_rdns(&host) {
-                                            entry.org = Some(org.to_string());
-                                            entry.reputation = infer_reputation(Some(org));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Ok(mut guard) = c_clone.lock() {
-                for ip in rdns_queue {
+        let tx = rdns_sender();
+        for ip in rdns_queue {
+            if tx.try_send(ip.clone()).is_err() {
+                if let Ok(mut guard) = c.lock() {
                     guard.rdns_in_flight.remove(&ip);
                 }
             }
-        });
+        }
     }
 
     result
