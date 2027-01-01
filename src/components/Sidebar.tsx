@@ -1,0 +1,210 @@
+import React from "react";
+import {
+  Activity,
+  Bell,
+  Globe2,
+  Laptop,
+  Network,
+  Shield,
+  ShieldAlert,
+  Wifi,
+} from "lucide-react";
+import { EngineStatus, ViewMode } from "../types/telemetry";
+
+interface SidebarProps {
+  viewMode: ViewMode;
+  onChangeView: (view: ViewMode) => void;
+  engineStatus: EngineStatus | null;
+  alertCount: number;
+  blockedCount: number;
+  lanCount: number;
+  appCount: number;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  viewMode,
+  onChangeView,
+  engineStatus,
+  alertCount,
+  blockedCount,
+  lanCount,
+  appCount,
+}) => {
+  const navItems: Array<{
+    id: ViewMode;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    badgeTone?: "cyan" | "amber" | "rose" | "indigo";
+  }> = [
+    {
+      id: "topology",
+      label: "Network Map",
+      icon: <Network className="w-5 h-5" />,
+    },
+    {
+      id: "world",
+      label: "World GeoIP",
+      icon: <Globe2 className="w-5 h-5" />,
+    },
+    {
+      id: "apps",
+      label: "Apps & Firewall",
+      icon: <Shield className="w-5 h-5" />,
+      badge: blockedCount > 0 ? blockedCount : appCount,
+      badgeTone: blockedCount > 0 ? "rose" : "cyan",
+    },
+    {
+      id: "lan",
+      label: "LAN Things",
+      icon: <Wifi className="w-5 h-5" />,
+      badge: lanCount,
+      badgeTone: "indigo",
+    },
+    {
+      id: "alerts",
+      label: "Alertas",
+      icon: <Bell className="w-5 h-5" />,
+      badge: alertCount,
+      badgeTone: alertCount > 0 ? "amber" : undefined,
+    },
+  ];
+
+  const mode = engineStatus?.engineMode ?? "mock";
+  const modeLabel =
+    mode === "live" ? "LIVE ETW" : mode === "partial" ? "PARTIAL" : "DEMO";
+  const modeColor =
+    mode === "live"
+      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+      : mode === "partial"
+        ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+        : "bg-cyan-500/15 text-cyan-300 border-cyan-500/30";
+
+  return (
+    <aside className="w-[74px] lg:w-[216px] shrink-0 h-full glass-panel border-y-0 border-l-0 flex flex-col justify-between py-4 px-2.5 lg:px-3.5 select-none z-20">
+      <div>
+        {/* Brand */}
+        <div className="flex items-center gap-3 px-1.5 mb-7">
+          <div className="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-400/25 via-sky-500/15 to-emerald-400/20 border border-cyan-400/30 flex items-center justify-center shadow-[0_0_24px_rgba(34,211,238,0.2)]">
+            <Activity className="w-5 h-5 text-cyan-300" />
+            <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_#10B981] animate-pulse-soft" />
+          </div>
+          <div className="hidden lg:block leading-tight">
+            <div className="text-sm font-semibold tracking-wide text-white flex items-center gap-1.5">
+              NetPulse
+              <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/60">
+                v0.1
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400">Live Network Map</div>
+          </div>
+        </div>
+
+        {/* Navigation */}
+        <nav className="flex flex-col gap-1.5">
+          {navItems.map((item) => {
+            const active = viewMode === item.id;
+            const badgeClasses =
+              item.badgeTone === "rose"
+                ? "bg-rose-500/20 text-rose-300 border-rose-500/30"
+                : item.badgeTone === "amber"
+                  ? "bg-amber-500/20 text-amber-300 border-amber-500/30"
+                  : item.badgeTone === "indigo"
+                    ? "bg-indigo-500/20 text-indigo-300 border-indigo-500/30"
+                    : "bg-cyan-500/15 text-cyan-300 border-cyan-500/25";
+
+            return (
+              <button
+                key={item.id}
+                onClick={() => onChangeView(item.id)}
+                title={item.label}
+                className={`group relative flex items-center justify-center lg:justify-between gap-3 px-2.5 lg:px-3 py-2.5 rounded-xl text-sm font-medium transition-all cursor-pointer ${
+                  active
+                    ? "bg-cyan-500/12 text-white border border-cyan-400/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                    : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/45 border border-transparent"
+                }`}
+              >
+                {active && (
+                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 rounded-r-full bg-cyan-400 shadow-[0_0_10px_#22D3EE]" />
+                )}
+                <div className="flex items-center gap-3">
+                  <span
+                    className={
+                      active
+                        ? "text-cyan-300"
+                        : "text-slate-400 group-hover:text-slate-200"
+                    }
+                  >
+                    {item.icon}
+                  </span>
+                  <span className="hidden lg:inline">{item.label}</span>
+                </div>
+                {item.badge !== undefined && item.badge > 0 && (
+                  <span
+                    className={`hidden lg:inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 text-[11px] font-mono-num rounded-full border ${badgeClasses}`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      {/* Engine Status Footer */}
+      <div className="space-y-2.5">
+        <div
+          className="rounded-xl p-2.5 lg:p-3 bg-slate-900/70 border border-slate-800/80"
+          title={engineStatus?.message ?? "Estado del motor de telemetría"}
+        >
+          <div className="flex items-center justify-center lg:justify-between gap-2">
+            <span className="hidden lg:flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-400 font-medium">
+              <Laptop className="w-3.5 h-3.5 text-slate-500" />
+              Engine
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 text-[10px] font-mono-num font-semibold px-2 py-0.5 rounded-full border ${modeColor}`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  mode === "live"
+                    ? "bg-emerald-400"
+                    : mode === "partial"
+                      ? "bg-amber-400"
+                      : "bg-cyan-400"
+                }`}
+              />
+              {modeLabel}
+            </span>
+          </div>
+
+          <div className="hidden lg:grid grid-cols-2 gap-1.5 mt-2.5 text-[10px] text-slate-400">
+            <StatusDot label="ETW" on={Boolean(engineStatus?.etwActive)} />
+            <StatusDot label="IPHelper" on={Boolean(engineStatus?.ipHelperActive)} />
+            <StatusDot label="GeoIP" on={Boolean(engineStatus?.geoipLoaded)} />
+            <StatusDot label="Firewall" on={Boolean(engineStatus?.firewallReady)} />
+          </div>
+
+          {mode === "mock" && (
+            <div className="hidden lg:flex items-start gap-1.5 mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] text-slate-400 leading-snug">
+              <ShieldAlert className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
+              <span>Simulador activo. Listo para colectores Rust en Windows.</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+};
+
+const StatusDot: React.FC<{ label: string; on: boolean }> = ({ label, on }) => (
+  <div className="flex items-center gap-1.5">
+    <span
+      className={`w-1.5 h-1.5 rounded-full ${
+        on ? "bg-emerald-400 shadow-[0_0_6px_#10B981]" : "bg-slate-600"
+      }`}
+    />
+    <span className={on ? "text-slate-200" : "text-slate-500"}>{label}</span>
+  </div>
+);
