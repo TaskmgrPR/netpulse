@@ -47,11 +47,14 @@ export const App: React.FC = () => {
     const bridge = new TelemetryBridge();
     bridgeRef.current = bridge;
 
-    setHistory(bridge.getSeedHistory());
-    setAlerts(bridge.getInitialAlerts());
-
     void bridge.start({
-      onStatus: (st) => setEngineStatus(st),
+      onStatus: (st) => {
+        setEngineStatus(st);
+        if (st.engineMode === "mock") {
+          setHistory(bridge.getSeedHistory());
+          setAlerts(bridge.getInitialAlerts());
+        }
+      },
       onSnapshot: (snap) => {
         setSnapshot(snap);
         setHistory((prev) => [...prev.slice(-89), snap.historyPoint]);

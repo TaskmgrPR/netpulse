@@ -197,10 +197,11 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       accent: "#22D3EE",
     });
 
-    // 2. Inner Ring: Applications
-    const visibleApps = snapshot.apps.filter((a) => activeAppIds.has(a.id));
+    // 2. Inner Ring: Applications (dynamic radius for busy real machines)
+    const visibleApps = snapshot.apps.filter((a) => activeAppIds.has(a.id)).slice(0, 20);
+    const visibleAppSet = new Set(visibleApps.map((a) => a.id));
     const appAngleMap = new Map<string, number>();
-    const innerRadius = 205;
+    const innerRadius = Math.max(205, Math.min(285, visibleApps.length * 22));
 
     visibleApps.forEach((app, idx) => {
       const angle = (idx / Math.max(visibleApps.length, 1)) * Math.PI * 2 - Math.PI / 2;
@@ -262,11 +263,15 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
     }
 
     outerSeeds.sort((a, b) => a.preferredAngle - b.preferredAngle);
-    const outerRadius = 405;
+    const cappedOuter = outerSeeds.slice(0, 28);
+    const visibleOuterIds = new Set(
+      cappedOuter.map((s) => (s.kind === "remote" ? s.item.id : s.item.id))
+    );
+    const outerRadius = Math.max(405, Math.min(540, cappedOuter.length * 22));
 
-    outerSeeds.forEach((seed, idx) => {
+    cappedOuter.forEach((seed, idx) => {
       const angle =
-        (idx / Math.max(outerSeeds.length, 1)) * Math.PI * 2 - Math.PI / 2 + 0.14;
+        (idx / Math.max(cappedOuter.length, 1)) * Math.PI * 2 - Math.PI / 2 + 0.14;
       const defaultX = Math.cos(angle) * outerRadius;
       const defaultY = Math.sin(angle) * outerRadius;
 
@@ -324,8 +329,9 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       }
     });
 
-    // 4. App -> Target Edges
+    // 4. App -> Target Edges (only between visible nodes)
     for (const c of visibleEdgesRaw) {
+      if (!visibleAppSet.has(c.appId) || !visibleOuterIds.has(c.targetId)) continue;
       edges.push({
         id: c.id,
         fromId: c.appId,

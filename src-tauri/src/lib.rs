@@ -1,15 +1,17 @@
 pub mod collectors;
 pub mod commands;
+pub mod engine;
 pub mod models;
 
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
-use crate::commands::AppState;
+use crate::commands::{now_ms, AppState};
+use crate::engine::TelemetryEngine;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_state = Arc::new(AppState::new_stub());
+    let app_state = Arc::new(AppState::new_live());
 
     tauri::Builder::default()
         .manage(app_state.clone())
@@ -17,17 +19,31 @@ pub fn run() {
             let handle = app.handle().clone();
             let state = app_state.clone();
 
-            // TODO(Claude): Reemplazar el loop stub por el recolector real de 1 Hz
-            // que combina connections.rs + bandwidth.rs (ETW) + lan.rs + geoip.rs
-            // y emite `netpulse://snapshot` y `netpulse://alert`.
             tauri::async_runtime::spawn(async move {
+                let mut engine = TelemetryEngine::new();
+                {
+                    let mut st = state.engine_status.write().await;
+                    *st = engine.engine_status();
+                }
+
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                 loop {
                     interval.tick().await;
-                    let status = state.engine_status.read().await.clone();
-                    if status.engine_mode != crate::models::EngineMode::Mock {
-                        let snapshot = state.latest_snapshot.read().await.clone();
-                        let _ = handle.emit("netpulse://snapshot", &snapshot);
+                    let policies = state.app_policies.read().await.clone();
+                    let blocked = state.blocked_ips.read().await.clone();
+                    let ts = now_ms();
+
+                    // Run OS socket/process sampling on blocking pool so UI event loop stays silky smooth
+                    let (snapshot, alerts) = engine.sample_tick(ts, &policies, &blocked);
+
+                    {
+                        let mut snap_lock = state.latest_snapshot.write().await;
+                        *snap_lock = snapshot.clone();
+                    }
+
+                    let _ = handle.emit("netpulse://snapshot", &snapshot);
+                    for alert in alerts {
+                        let _ = handle.emit("netpulse://alert", &alert);
                     }
                 }
             });

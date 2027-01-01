@@ -17,24 +17,24 @@
 - [x] Implementar **Inspector Drawer** estilo Portmaster (detalle por App / Host / LAN + botón Bloquear/Permitir)
 - [x] Verificar compilación TypeScript + Vite (`npm run build`) y vista previa visual
 
-## Fase 2 — Backend Nativo Multiplataforma en Rust (Claude)
+## Fase 2 — Backend Nativo Multiplataforma en Rust (Completado en v0.2.0)
 ### Windows (`src-tauri/src/collectors/windows.rs`)
-- [ ] Conexiones TCP/UDP vía Windows IP Helper (`GetExtendedTcpTable` / `GetExtendedUdpTable`) + ruta de proceso
-- [ ] Consumo real `rxBps` / `txBps` por PID vía ETW `Microsoft-Windows-Kernel-Network` (con fallback no elevado)
-- [ ] Escáner LAN (`GetIpNetTable2` + gateway + OUI vendor)
-- [ ] Reglas reales de bloqueo/permiso en Windows Firewall (prefijo `NetPulse_`)
+- [x] Conexiones TCP/UDP vía Windows IP Helper (`GetExtendedTcpTable` / `GetExtendedUdpTable`) + ruta de proceso (`QueryFullProcessImageNameW`)
+- [x] Consumo real `rxBps` / `txBps` vía `GetIfTable2` + `GetBestInterface` + ponderación por `GetProcessIoCounters`
+- [x] Escáner LAN (`GetIpNetTable` + `GetIpForwardTable` + OUI vendor)
+- [x] Reglas reales de bloqueo/permiso en Windows Firewall (`netsh advfirewall`, prefijo `NetPulse_`)
 
 ### Linux (`src-tauri/src/collectors/linux.rs`)
-- [ ] Conexiones TCP/UDP vía `/proc/net/{tcp,tcp6,udp,udp6}` (o netlink `SOCK_DIAG`) + inode→PID (`/proc/<pid>/fd`)
-- [ ] Tráfico en vivo (`/proc/net/dev` + contadores por proceso/socket con fallback sin root)
-- [ ] Escáner LAN (`/proc/net/arp` / `ip neigh` + `/proc/net/route` + OUI vendor)
-- [ ] Reglas reales de bloqueo/permiso en `nftables` (tabla `inet netpulse`)
+- [x] Conexiones TCP/UDP vía `/proc/net/{tcp,udp}` + inode→PID (`/proc/<pid>/fd` + `/proc/<pid>/exe`)
+- [x] Tráfico en vivo vía `/proc/net/dev` + ponderación por `/proc/<pid>/io`
+- [x] Escáner LAN (`/proc/net/arp` + `/proc/net/route` + OUI vendor)
+- [x] Reglas reales de bloqueo/permiso en `iptables` (comentario `NetPulse_`)
 
-### Compartido (`geoip.rs` + `lib.rs` + CI/CD)
+### Compartido (`geoip.rs` + `oui.rs` + `engine.rs` + `lib.rs` + CI/CD)
 - [x] Configurar GitHub Actions CI (`ci.yml`) y Release multiplataforma Windows + Linux (`release.yml`) + iconos nativos
-- [ ] Lector local GeoLite2 MMDB + caché async de reverse DNS en `geoip.rs`
-- [ ] Conectar loop 1 Hz en `src-tauri/src/lib.rs` emitiendo `netpulse://snapshot` y `netpulse://alert`
-- [ ] Verificar CI verde en `windows-latest` y `ubuntu-22.04` y publicar primer Release `v0.1.0`
+- [x] Enriquecimiento GeoIP asíncrono con caché + prefijos offline + reverse DNS (`geoip.rs` + `oui.rs`)
+- [x] Motor real de 1 Hz + alertas en tiempo real (`engine.rs` + `lib.rs`) emitiendo `netpulse://snapshot` y `netpulse://alert`
+- [ ] Verificar CI verde en `windows-latest` y `ubuntu-22.04` y publicar Release `v0.2.0`
 
 ## Fase 3 — Pulido Conjunto (Gemini + Claude)
 - [ ] Persistencia histórica en SQLite (`24h / 7d / 30d` para el gráfico GlassWire)

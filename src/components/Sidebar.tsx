@@ -72,7 +72,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const mode = engineStatus?.engineMode ?? "mock";
   const modeLabel =
-    mode === "live" ? "LIVE ETW" : mode === "partial" ? "PARTIAL" : "DEMO";
+    mode === "live"
+      ? engineStatus?.elevated
+        ? "LIVE · ADMIN"
+        : "LIVE"
+      : mode === "partial"
+        ? "PARTIAL"
+        : "DEMO";
   const modeColor =
     mode === "live"
       ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
@@ -93,7 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="text-sm font-semibold tracking-wide text-white flex items-center gap-1.5">
               NetPulse
               <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/60">
-                v0.1
+                v0.2
               </span>
             </div>
             <div className="text-[11px] text-slate-400">Live Network Map</div>

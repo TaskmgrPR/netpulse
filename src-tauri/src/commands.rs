@@ -1,6 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::collectors;
 use crate::collectors::firewall;
 use crate::collectors::lan;
 use crate::models::{
@@ -11,24 +13,29 @@ use crate::models::{
 pub struct AppState {
     pub latest_snapshot: RwLock<TelemetrySnapshot>,
     pub engine_status: RwLock<EngineStatus>,
+    pub app_policies: RwLock<HashMap<String, FirewallPolicy>>,
+    pub blocked_ips: RwLock<HashSet<String>>,
 }
 
 impl AppState {
-    pub fn new_stub() -> Self {
+    pub fn new_live() -> Self {
         let now = now_ms();
+        let elevated = collectors::is_elevated();
+        let host = collectors::get_host_identity();
+
         Self {
             latest_snapshot: RwLock::new(TelemetrySnapshot {
                 timestamp_ms: now,
-                engine_mode: EngineMode::Mock,
-                elevated: false,
+                engine_mode: EngineMode::Live,
+                elevated,
                 local_host: LocalHostInfo {
-                    hostname: "WINDOWS-PC".to_string(),
-                    local_ip: "192.168.1.100".to_string(),
-                    gateway_ip: "192.168.1.1".to_string(),
-                    interface_name: "Wi-Fi".to_string(),
-                    lat: Some(18.4655),
-                    lon: Some(-66.1057),
-                    country_code: Some("PR".to_string()),
+                    hostname: host.hostname,
+                    local_ip: host.local_ip,
+                    gateway_ip: host.gateway_ip,
+                    interface_name: host.interface_name,
+                    lat: None,
+                    lon: None,
+                    country_code: None,
                 },
                 totals: BandwidthTotals::default(),
                 apps: vec![],
@@ -43,18 +50,17 @@ impl AppState {
                 },
             }),
             engine_status: RwLock::new(EngineStatus {
-                engine_mode: EngineMode::Mock,
-                elevated: false,
-                etw_active: false,
-                ip_helper_active: false,
-                lan_scanner_active: false,
-                geoip_loaded: false,
-                firewall_ready: false,
-                message: Some(
-                    "Backend collectors are stubbed — ready for Windows ETW / IP Helper implementation."
-                        .to_string(),
-                ),
+                engine_mode: EngineMode::Live,
+                elevated,
+                etw_active: true,
+                ip_helper_active: true,
+                lan_scanner_active: true,
+                geoip_loaded: true,
+                firewall_ready: elevated,
+                message: Some("Motor nativo inicializado.".to_string()),
             }),
+            app_policies: RwLock::new(HashMap::new()),
+            blocked_ips: RwLock::new(HashSet::new()),
         }
     }
 }
@@ -82,16 +88,34 @@ pub async fn get_initial_snapshot(
 
 #[tauri::command]
 pub async fn set_app_firewall_policy(
+    state: tauri::State<'_, Arc<AppState>>,
     app_id: String,
     exe_path: String,
     policy: FirewallPolicy,
 ) -> Result<PolicyResult, String> {
-    firewall::apply_app_policy(&app_id, &exe_path, policy).await
+    let result = firewall::apply_app_policy(&app_id, &exe_path, policy.clone()).await?;
+    if result.success {
+        state.app_policies.write().await.insert(app_id, policy);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
-pub async fn set_host_block(ip: String, blocked: bool) -> Result<PolicyResult, String> {
-    firewall::apply_host_block(&ip, blocked).await
+pub async fn set_host_block(
+    state: tauri::State<'_, Arc<AppState>>,
+    ip: String,
+    blocked: bool,
+) -> Result<PolicyResult, String> {
+    let result = firewall::apply_host_block(&ip, blocked).await?;
+    if result.success {
+        let mut set = state.blocked_ips.write().await;
+        if blocked {
+            set.insert(ip);
+        } else {
+            set.remove(&ip);
+        }
+    }
+    Ok(result)
 }
 
 #[tauri::command]
