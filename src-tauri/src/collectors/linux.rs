@@ -31,9 +31,10 @@ pub fn is_elevated() -> bool {
 
 pub fn get_host_identity() -> HostIdentity {
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|_| "LINUX-HOST".to_string());
+        .unwrap_or_else(|| "LINUX-HOST".to_string());
 
     let local_ip = detect_local_ip_fallback();
     let (iface, gateway_ip) = get_default_route().unwrap_or_else(|| {
@@ -236,9 +237,10 @@ pub fn sample_processes(pids: &HashSet<u32>) -> HashMap<u32, RawProcessInfo> {
         }
 
         let comm = fs::read_to_string(format!("/proc/{}/comm", pid))
+            .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|_| format!("pid-{}", pid));
+            .unwrap_or_else(|| format!("pid-{}", pid));
 
         let exe_path = fs::read_link(format!("/proc/{}/exe", pid))
             .ok()
