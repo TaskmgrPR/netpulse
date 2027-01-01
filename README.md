@@ -60,3 +60,11 @@ Y los deja adjuntos en **GitHub Releases** listos para descargar y compartir.
 - [`CONTRACT.md`](./CONTRACT.md) — Contrato compartido IPC (`netpulse://snapshot`, `netpulse://alert`, Tauri commands)
 - [`CLAUDE.md`](./CLAUDE.md) — Guía del backend nativo en Rust (Windows + Linux)
 - [`TASKS.md`](./TASKS.md) — Roadmap y estado actual
+
+---
+
+## Privacidad, Firma Digital y Licencia
+
+- **Privacidad 100% Offline:** NetPulse no recopila telemetría ni envía tus direcciones IP a servicios externos. Consulta [`CODE_SIGNING_POLICY.md`](./CODE_SIGNING_POLICY.md).
+- **Code Signing:** Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+- **Licencia:** Distribuido bajo licencia [`MIT`](./LICENSE).
