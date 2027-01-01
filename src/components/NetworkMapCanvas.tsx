@@ -20,13 +20,13 @@ interface NetworkMapCanvasProps {
   resetSignal: number;
 }
 
-interface GraphNode {
+interface GraphNodeTarget {
   id: string;
   kind: "host" | "app" | "remote" | "lan";
   label: string;
   sublabel: string;
-  x: number;
-  y: number;
+  targetX: number;
+  targetY: number;
   radius: number;
   rxBps: number;
   txBps: number;
@@ -34,6 +34,15 @@ interface GraphNode {
   suspicious?: boolean;
   badge?: string;
   accent: string;
+}
+
+interface AnimatedNode extends GraphNodeTarget {
+  x: number;
+  y: number;
+  alpha: number;
+  targetAlpha: number;
+  displayBps: number;
+  lastActiveMs: number;
 }
 
 interface GraphEdge {
@@ -59,6 +68,60 @@ const APP_CATEGORY_COLORS: Record<AppNode["category"], string> = {
   other: "#22D3EE",
 };
 
+const TAU = Math.PI * 2;
+const GRACE_MS = 3800; // Keep brief sockets gently visible for ~3.8s instead of flickering
+
+function normalizeAngle(a: number): number {
+  let r = a % TAU;
+  if (r < 0) r += TAU;
+  return r;
+}
+
+function angularDist(a: number, b: number): number {
+  const diff = Math.abs(normalizeAngle(a) - normalizeAngle(b));
+  return Math.min(diff, TAU - diff);
+}
+
+/**
+ * Picks a clean, stable angle in the widest open angular gap so newly arriving apps
+ * never collide with existing nodes AND existing nodes never teleport when others arrive.
+ */
+function pickWidestGapAngle(usedAngles: number[], preferred?: number): number {
+  if (usedAngles.length === 0) {
+    return preferred !== undefined ? normalizeAngle(preferred) : normalizeAngle(-Math.PI / 2);
+  }
+
+  // If a preferred angle (e.g. near a host's parent app) has comfortable clearance, use it!
+  if (preferred !== undefined) {
+    const pref = normalizeAngle(preferred);
+    const minClearance = Math.min(0.24, TAU / (usedAngles.length + 3) * 0.72);
+    // Try preferred, then small symmetric offsets around preferred
+    const offsets = [0, 0.16, -0.16, 0.32, -0.32, 0.48, -0.48, 0.66, -0.66];
+    for (const off of offsets) {
+      const candidate = normalizeAngle(pref + off);
+      const nearest = Math.min(...usedAngles.map((u) => angularDist(candidate, u)));
+      if (nearest >= minClearance) {
+        return candidate;
+      }
+    }
+  }
+
+  // Fallback: center of the largest angular gap around the orbit
+  const sorted = [...usedAngles].map(normalizeAngle).sort((a, b) => a - b);
+  let bestGap = -1;
+  let bestAngle = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const a = sorted[i];
+    const b = i + 1 < sorted.length ? sorted[i + 1] : sorted[0] + TAU;
+    const gap = b - a;
+    if (gap > bestGap) {
+      bestGap = gap;
+      bestAngle = normalizeAngle(a + gap * 0.5);
+    }
+  }
+  return bestAngle;
+}
+
 export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
   snapshot,
   filter,
@@ -70,10 +133,26 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Camera transform (world -> screen)
-  const cameraRef = useRef({ x: 0, y: 0, zoom: 0.92 });
-  // Persist user-dragged node positions across 1 Hz snapshots
+  // Smoothly damped camera (actual vs target)
+  const cameraRef = useRef({
+    x: 0,
+    y: 0,
+    zoom: 0.92,
+    targetX: 0,
+    targetY: 0,
+    targetZoom: 0.92,
+  });
+
+  // Persistent stable angular slots (prevents apps/hosts from jumping every second!)
+  const appAnglesRef = useRef<Map<string, number>>(new Map());
+  const outerAnglesRef = useRef<Map<string, number>>(new Map());
+  // Persistent user-dragged coordinates
   const customPosRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+  // Persistent animated node states for silky 60fps interpolation & fade-out grace
+  const animNodesRef = useRef<Map<string, AnimatedNode>>(new Map());
+  const activeEdgesRef = useRef<GraphEdge[]>([]);
+  const orbitRadiiRef = useRef({ inner: 210, outer: 410, targetInner: 210, targetOuter: 410 });
+
   const dragRef = useRef<{
     mode: "none" | "pan" | "node";
     nodeId?: string;
@@ -97,15 +176,20 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
   const [showLabels, setShowLabels] = useState<boolean>(true);
 
   useEffect(() => {
-    cameraRef.current = { x: 0, y: 0, zoom: 0.92 };
+    cameraRef.current.targetX = 0;
+    cameraRef.current.targetY = 0;
+    cameraRef.current.targetZoom = 0.92;
     customPosRef.current.clear();
+    appAnglesRef.current.clear();
+    outerAnglesRef.current.clear();
     setZoomPct(92);
   }, [resetSignal]);
 
-  // Build deterministic radial graph layout from snapshot + filters
-  const graph = useMemo(() => {
-    if (!snapshot) return { nodes: [] as GraphNode[], edges: [] as GraphEdge[] };
+  // Update target layout from snapshot WITHOUT ever scrambling existing node angles!
+  useEffect(() => {
+    if (!snapshot) return;
 
+    const now = performance.now();
     const q = searchQuery.trim().toLowerCase();
 
     const filteredConnections = snapshot.connections.filter((c) => {
@@ -160,7 +244,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
     });
 
     const activeAppIds = new Set<string>(visibleEdgesRaw.map((c) => c.appId));
-    // Also include apps matching search directly or blocked apps when filter === "blocked"
     for (const app of snapshot.apps) {
       if (filter === "blocked" && app.policy === "block") activeAppIds.add(app.id);
       if (q && matchesSearch(app.id)) activeAppIds.add(app.id);
@@ -177,18 +260,18 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       for (const d of snapshot.lanDevices) activeLanIds.add(d.id);
     }
 
-    const nodes: GraphNode[] = [];
+    const targets = new Map<string, GraphNodeTarget>();
     const edges: GraphEdge[] = [];
 
     // 1. Center Local Host Node
-    const hostPos = customPosRef.current.get("local-host") ?? { x: 0, y: 0 };
-    nodes.push({
+    const hostCustom = customPosRef.current.get("local-host");
+    targets.set("local-host", {
       id: "local-host",
       kind: "host",
       label: snapshot.localHost.hostname,
       sublabel: `${snapshot.localHost.localIp} · ${snapshot.localHost.interfaceName}`,
-      x: hostPos.x,
-      y: hostPos.y,
+      targetX: hostCustom?.x ?? 0,
+      targetY: hostCustom?.y ?? 0,
       radius: 34,
       rxBps: snapshot.totals.rxBps,
       txBps: snapshot.totals.txBps,
@@ -197,28 +280,43 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       accent: "#22D3EE",
     });
 
-    // 2. Inner Ring: Applications (dynamic radius for busy real machines)
-    const visibleApps = snapshot.apps.filter((a) => activeAppIds.has(a.id)).slice(0, 20);
+    // 2. Inner Ring: Applications (sorted stably by ID so newly added apps get deterministic slots)
+    const visibleApps = snapshot.apps
+      .filter((a) => activeAppIds.has(a.id))
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .slice(0, 22);
     const visibleAppSet = new Set(visibleApps.map((a) => a.id));
-    const appAngleMap = new Map<string, number>();
+
     const innerRadius = Math.max(205, Math.min(285, visibleApps.length * 22));
+    orbitRadiiRef.current.targetInner = innerRadius;
 
-    visibleApps.forEach((app, idx) => {
-      const angle = (idx / Math.max(visibleApps.length, 1)) * Math.PI * 2 - Math.PI / 2;
-      appAngleMap.set(app.id, angle);
+    // Collect currently occupied app angles for active nodes so new apps fill empty gaps cleanly
+    const usedAppAngles: number[] = [];
+    for (const app of visibleApps) {
+      const existing = appAnglesRef.current.get(app.id);
+      if (existing !== undefined) usedAppAngles.push(existing);
+    }
 
-      const defaultX = Math.cos(angle) * innerRadius;
-      const defaultY = Math.sin(angle) * innerRadius;
-      const pos = customPosRef.current.get(app.id) ?? { x: defaultX, y: defaultY };
+    for (const app of visibleApps) {
+      let angle = appAnglesRef.current.get(app.id);
+      if (angle === undefined) {
+        angle = pickWidestGapAngle(usedAppAngles);
+        appAnglesRef.current.set(app.id, angle);
+        usedAppAngles.push(angle);
+      }
 
+      const custom = customPosRef.current.get(app.id);
+      const tx = custom?.x ?? Math.cos(angle) * innerRadius;
+      const ty = custom?.y ?? Math.sin(angle) * innerRadius;
       const blocked = app.policy === "block";
-      nodes.push({
+
+      targets.set(app.id, {
         id: app.id,
         kind: "app",
         label: app.name,
         sublabel: blocked ? "BLOQUEADA" : formatBps(app.rxBps + app.txBps),
-        x: pos.x,
-        y: pos.y,
+        targetX: tx,
+        targetY: ty,
         radius: 22,
         rxBps: app.rxBps,
         txBps: app.txBps,
@@ -237,12 +335,12 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         encrypted: true,
         kind: "core-app",
       });
-    });
+    }
 
-    // 3. Outer Ring: Remote Hosts & LAN Devices (ordered by connected app angle to reduce crossings)
+    // 3. Outer Ring: Remote Hosts & LAN Devices (persistent stable slots near their primary app!)
     type OuterSeed =
-      | { kind: "remote"; item: RemoteHostNode; preferredAngle: number }
-      | { kind: "lan"; item: LanDeviceNode; preferredAngle: number };
+      | { id: string; kind: "remote"; item: RemoteHostNode; preferredAngle?: number }
+      | { id: string; kind: "lan"; item: LanDeviceNode; preferredAngle?: number };
 
     const outerSeeds: OuterSeed[] = [];
 
@@ -250,42 +348,59 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       const item = remoteMap.get(rid);
       if (!item) continue;
       const conn = visibleEdgesRaw.find((c) => c.targetId === rid);
-      const preferredAngle = (conn && appAngleMap.get(conn.appId)) ?? 0;
-      outerSeeds.push({ kind: "remote", item, preferredAngle });
+      const preferredAngle = conn ? appAnglesRef.current.get(conn.appId) : undefined;
+      outerSeeds.push({ id: item.id, kind: "remote", item, preferredAngle });
     }
 
     for (const lid of activeLanIds) {
       const item = lanMap.get(lid);
       if (!item) continue;
       const conn = visibleEdgesRaw.find((c) => c.targetId === lid);
-      const preferredAngle = (conn && appAngleMap.get(conn.appId)) ?? Math.PI * 0.75;
-      outerSeeds.push({ kind: "lan", item, preferredAngle });
+      const preferredAngle = conn ? appAnglesRef.current.get(conn.appId) : Math.PI * 0.78;
+      outerSeeds.push({ id: item.id, kind: "lan", item, preferredAngle });
     }
 
-    outerSeeds.sort((a, b) => a.preferredAngle - b.preferredAngle);
-    const cappedOuter = outerSeeds.slice(0, 28);
-    const visibleOuterIds = new Set(
-      cappedOuter.map((s) => (s.kind === "remote" ? s.item.id : s.item.id))
-    );
-    const outerRadius = Math.max(405, Math.min(540, cappedOuter.length * 22));
+    // Stable deterministic cap (prioritize already-placed nodes so nothing flickers out!)
+    outerSeeds.sort((a, b) => {
+      const aKnown = outerAnglesRef.current.has(a.id) ? 0 : 1;
+      const bKnown = outerAnglesRef.current.has(b.id) ? 0 : 1;
+      if (aKnown !== bKnown) return aKnown - bKnown;
+      return a.id.localeCompare(b.id);
+    });
 
-    cappedOuter.forEach((seed, idx) => {
-      const angle =
-        (idx / Math.max(cappedOuter.length, 1)) * Math.PI * 2 - Math.PI / 2 + 0.14;
-      const defaultX = Math.cos(angle) * outerRadius;
-      const defaultY = Math.sin(angle) * outerRadius;
+    const cappedOuter = outerSeeds.slice(0, 30);
+    const visibleOuterIds = new Set(cappedOuter.map((s) => s.id));
+    const outerRadius = Math.max(405, Math.min(540, cappedOuter.length * 22));
+    orbitRadiiRef.current.targetOuter = outerRadius;
+
+    const usedOuterAngles: number[] = [];
+    for (const seed of cappedOuter) {
+      const existing = outerAnglesRef.current.get(seed.id);
+      if (existing !== undefined) usedOuterAngles.push(existing);
+    }
+
+    for (const seed of cappedOuter) {
+      let angle = outerAnglesRef.current.get(seed.id);
+      if (angle === undefined) {
+        angle = pickWidestGapAngle(usedOuterAngles, seed.preferredAngle);
+        outerAnglesRef.current.set(seed.id, angle);
+        usedOuterAngles.push(angle);
+      }
+
+      const custom = customPosRef.current.get(seed.id);
+      const tx = custom?.x ?? Math.cos(angle) * outerRadius;
+      const ty = custom?.y ?? Math.sin(angle) * outerRadius;
 
       if (seed.kind === "remote") {
         const h = seed.item;
-        const pos = customPosRef.current.get(h.id) ?? { x: defaultX, y: defaultY };
         const suspicious = h.reputation === "suspicious";
-        nodes.push({
+        targets.set(h.id, {
           id: h.id,
           kind: "remote",
           label: h.org || shortenHostname(h.hostname, h.ip),
           sublabel: `${countryCodeToFlag(h.countryCode)} ${h.countryCode} · ${h.ip}`,
-          x: pos.x,
-          y: pos.y,
+          targetX: tx,
+          targetY: ty,
           radius: 19,
           rxBps: h.rxBps,
           txBps: h.txBps,
@@ -296,14 +411,13 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         });
       } else {
         const d = seed.item;
-        const pos = customPosRef.current.get(d.id) ?? { x: defaultX, y: defaultY };
-        nodes.push({
+        targets.set(d.id, {
           id: d.id,
           kind: "lan",
           label: d.hostname || d.vendor || d.ip,
           sublabel: `${d.isGateway ? "Gateway" : "LAN"} · ${d.ip}`,
-          x: pos.x,
-          y: pos.y,
+          targetX: tx,
+          targetY: ty,
           radius: 18,
           rxBps: d.rxBps,
           txBps: d.txBps,
@@ -312,7 +426,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           accent: "#818CF8",
         });
 
-        // Connect unlinked LAN devices gently to local host so user sees their LAN neighborhood
         const hasAppEdge = visibleEdgesRaw.some((c) => c.targetId === d.id);
         if (!hasAppEdge) {
           edges.push({
@@ -327,9 +440,9 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           });
         }
       }
-    });
+    }
 
-    // 4. App -> Target Edges (only between visible nodes)
+    // 4. App -> Target Edges
     for (const c of visibleEdgesRaw) {
       if (!visibleAppSet.has(c.appId) || !visibleOuterIds.has(c.targetId)) continue;
       edges.push({
@@ -346,12 +459,57 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       });
     }
 
-    return { nodes, edges };
+    // 5. Merge into persistent animated node registry (smooth spawn + 3.8s grace fade-out)
+    const animMap = animNodesRef.current;
+
+    for (const [id, target] of targets) {
+      const prev = animMap.get(id);
+      if (prev) {
+        prev.label = target.label;
+        prev.sublabel = target.sublabel;
+        prev.targetX = target.targetX;
+        prev.targetY = target.targetY;
+        prev.radius = target.radius;
+        prev.rxBps = target.rxBps;
+        prev.txBps = target.txBps;
+        prev.blocked = target.blocked;
+        prev.suspicious = target.suspicious;
+        prev.badge = target.badge;
+        prev.accent = target.accent;
+        prev.targetAlpha = 1;
+        prev.lastActiveMs = now;
+      } else {
+        // Spawn gently inward from target radius and glide smoothly into place
+        const spawnScale = target.kind === "host" ? 1 : 0.78;
+        animMap.set(id, {
+          ...target,
+          x: target.targetX * spawnScale,
+          y: target.targetY * spawnScale,
+          alpha: target.kind === "host" ? 1 : 0.05,
+          targetAlpha: 1,
+          displayBps: target.rxBps + target.txBps,
+          lastActiveMs: now,
+        });
+      }
+    }
+
+    // Gracefully fade out nodes no longer active instead of sudden popping
+    const isFiltering = filter !== "all" || Boolean(q);
+    for (const [id, node] of animMap) {
+      if (!targets.has(id)) {
+        node.rxBps = 0;
+        node.txBps = 0;
+        if (isFiltering || now - node.lastActiveMs > GRACE_MS) {
+          node.targetAlpha = 0;
+        } else {
+          node.targetAlpha = 0.42;
+        }
+      }
+    }
+
+    activeEdgesRef.current = edges;
   }, [snapshot, filter, searchQuery]);
 
-  // Keep latest graph/selection in refs for 60fps animation loop without recreating rAF
-  const graphRef = useRef(graph);
-  graphRef.current = graph;
   const hoveredRef = useRef<string | null>(hoveredId);
   hoveredRef.current = hoveredId;
   const selectedId = useMemo(() => {
@@ -364,11 +522,47 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
   const showLabelsRef = useRef(showLabels);
   showLabelsRef.current = showLabels;
 
-  // High-DPI 60fps Canvas Render Loop
+  // High-DPI 60fps Canvas Render Loop with frame-rate-independent exponential smoothing
   useEffect(() => {
     let rafId = 0;
+    let lastFrameMs = performance.now();
 
     const render = (timeMs: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (timeMs - lastFrameMs) / 1000));
+      lastFrameMs = timeMs;
+
+      // Smooth interpolation factors (consistent across 60Hz / 120Hz / 144Hz monitors)
+      const posK = 1 - Math.exp(-8.5 * dt);
+      const camK = 1 - Math.exp(-14 * dt);
+      const alphaK = 1 - Math.exp(-6.5 * dt);
+      const bpsK = 1 - Math.exp(-5 * dt);
+
+      // Update camera damping
+      const cam = cameraRef.current;
+      cam.x += (cam.targetX - cam.x) * camK;
+      cam.y += (cam.targetY - cam.y) * camK;
+      cam.zoom += (cam.targetZoom - cam.zoom) * camK;
+
+      const orb = orbitRadiiRef.current;
+      orb.inner += (orb.targetInner - orb.inner) * posK;
+      orb.outer += (orb.targetOuter - orb.outer) * posK;
+
+      // Update animated nodes & prune fully faded nodes
+      const animMap = animNodesRef.current;
+      const draggingNodeId = dragRef.current.mode === "node" ? dragRef.current.nodeId : undefined;
+      for (const [id, n] of animMap) {
+        if (id !== draggingNodeId) {
+          n.x += (n.targetX - n.x) * posK;
+          n.y += (n.targetY - n.y) * posK;
+        }
+        n.alpha += (n.targetAlpha - n.alpha) * alphaK;
+        n.displayBps += (n.rxBps + n.txBps - n.displayBps) * bpsK;
+
+        if (n.targetAlpha === 0 && n.alpha < 0.02) {
+          animMap.delete(id);
+        }
+      }
+
       const canvas = canvasRef.current;
       const container = containerRef.current;
       if (!canvas || !container) {
@@ -409,7 +603,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, width, height);
 
-      const cam = cameraRef.current;
       const cx = width / 2 + cam.x;
       const cy = height / 2 + cam.y;
       const zoom = cam.zoom;
@@ -430,7 +623,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       ctx.translate(cx, cy);
       ctx.scale(zoom, zoom);
 
-      // Concentric orbital guide rings
+      // Concentric orbital guide rings (smoothly sized)
       const drawOrbitRing = (r: number, label: string, color: string) => {
         ctx.save();
         ctx.beginPath();
@@ -447,28 +640,25 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         ctx.restore();
       };
 
-      drawOrbitRing(205, "APLICACIONES ACTIVAS", "rgba(56, 189, 248, 0.12)");
-      drawOrbitRing(405, "HOSTS REMOTOS (GEOIP) & RED LOCAL (LAN)", "rgba(129, 140, 248, 0.10)");
+      drawOrbitRing(orb.inner, "APLICACIONES ACTIVAS", "rgba(56, 189, 248, 0.12)");
+      drawOrbitRing(orb.outer, "HOSTS REMOTOS (GEOIP) & RED LOCAL (LAN)", "rgba(129, 140, 248, 0.10)");
 
       // Subtle radar sweep pulse from center
-      const pulsePhase = (timeMs * 0.00028) % 1;
-      const pulseR = 36 + pulsePhase * 390;
+      const pulsePhase = (timeMs * 0.00024) % 1;
+      const pulseR = 36 + pulsePhase * (orb.outer + 15);
       ctx.beginPath();
       ctx.arc(0, 0, pulseR, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(34, 211, 238, ${(1 - pulsePhase) * 0.14})`;
+      ctx.strokeStyle = `rgba(34, 211, 238, ${(1 - pulsePhase) * 0.13})`;
       ctx.lineWidth = 1.4;
       ctx.stroke();
 
-      const { nodes, edges } = graphRef.current;
-      const nodeById = new Map<string, GraphNode>(nodes.map((n) => [n.id, n]));
-
+      const edges = activeEdgesRef.current;
       const focusId = hoveredRef.current ?? selectedIdRef.current;
       const connectedIds = new Set<string>();
       const connectedEdges = new Set<string>();
 
       if (focusId) {
         connectedIds.add(focusId);
-        // First hop
         for (const e of edges) {
           if (e.fromId === focusId || e.toId === focusId) {
             connectedEdges.add(e.id);
@@ -476,7 +666,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
             connectedIds.add(e.toId);
           }
         }
-        // Trace back to local-host if an outer node is focused
         for (const e of edges) {
           if (e.kind === "core-app" && connectedIds.has(e.toId)) {
             connectedEdges.add(e.id);
@@ -485,21 +674,21 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         }
       }
 
-      // Draw curved Bézier edges + animated data packets
+      // Draw curved Bézier edges + smooth animated data packets
       const t = timeMs * 0.001;
       for (const e of edges) {
-        const from = nodeById.get(e.fromId);
-        const to = nodeById.get(e.toId);
+        const from = animMap.get(e.fromId);
+        const to = animMap.get(e.toId);
         if (!from || !to) continue;
 
         const isHighlighted = !focusId || connectedEdges.has(e.id);
-        const alpha = isHighlighted ? 1 : 0.12;
+        const edgeFade = Math.min(from.alpha, to.alpha);
+        const alpha = (isHighlighted ? 1 : 0.12) * edgeFade;
         const totalBps = e.rxBps + e.txBps;
         const thickness = e.blocked
           ? 1.5
-          : Math.min(4.2, Math.max(1.1, Math.log10(totalBps + 100) * 0.52));
+          : Math.min(4.2, Math.max(1.15, Math.log10(totalBps + 100) * 0.52));
 
-        // Gentle perpendicular curve offset
         const mx = (from.x + to.x) * 0.5;
         const my = (from.y + to.y) * 0.5;
         const dx = to.x - from.x;
@@ -532,13 +721,11 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Animated glowing telemetry packets flowing along active edges
-        if (!e.blocked && totalBps > 500 && isHighlighted) {
-          const speed = Math.min(1.35, 0.28 + Math.log10(totalBps + 10) * 0.14);
+        if (!e.blocked && totalBps > 400 && isHighlighted) {
+          const speed = Math.min(1.25, 0.28 + Math.log10(totalBps + 10) * 0.13);
           const packetCount = totalBps > 800_000 ? 3 : totalBps > 120_000 ? 2 : 1;
 
           for (let p = 0; p < packetCount; p++) {
-            // Download packet (target -> app -> host) in Cyan
             const uDown = 1 - ((t * speed + p / packetCount) % 1);
             const px =
               (1 - uDown) * (1 - uDown) * from.x +
@@ -559,8 +746,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
             ctx.shadowBlur = 0;
           }
 
-          // Upload packet (host -> app -> target) in Emerald
-          if (e.txBps > 8_000) {
+          if (e.txBps > 6_000) {
             const uUp = (t * (speed * 0.85) + 0.37) % 1;
             const ux =
               (1 - uUp) * (1 - uUp) * from.x +
@@ -583,18 +769,20 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         ctx.restore();
       }
 
-      // Draw Nodes
-      for (const n of nodes) {
+      // Draw Nodes smoothly
+      for (const n of animMap.values()) {
         const isFocused = n.id === focusId;
         const isSelected = n.id === selectedIdRef.current;
         const isRelated = !focusId || connectedIds.has(n.id);
-        const alpha = isRelated ? 1 : 0.22;
+        const alpha = (isRelated ? 1 : 0.22) * n.alpha;
+        if (alpha <= 0.01) continue;
 
         ctx.save();
         ctx.globalAlpha = alpha;
 
-        // Outer ambient glow
-        const glowRadius = n.radius + (isFocused || isSelected ? 18 : 11);
+        // Ambient glow scales subtly with smoothed throughput
+        const activityBoost = Math.min(8, Math.log10(n.displayBps + 10) * 1.1);
+        const glowRadius = n.radius + (isFocused || isSelected ? 18 : 10 + activityBoost);
         const halo = ctx.createRadialGradient(n.x, n.y, n.radius * 0.3, n.x, n.y, glowRadius);
         halo.addColorStop(0, `${n.accent}44`);
         halo.addColorStop(1, `${n.accent}00`);
@@ -603,7 +791,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         ctx.arc(n.x, n.y, glowRadius, 0, Math.PI * 2);
         ctx.fill();
 
-        // Node body (Hexagon for LAN, Circle for PC/App/Remote)
         ctx.beginPath();
         if (n.kind === "lan") {
           for (let i = 0; i < 6; i++) {
@@ -633,7 +820,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         ctx.strokeStyle = n.blocked ? "#F43F5E" : n.accent;
         ctx.stroke();
 
-        // Active activity ring around PC core
         if (n.kind === "host") {
           ctx.beginPath();
           ctx.arc(n.x, n.y, n.radius + 6, t * 0.8, t * 0.8 + Math.PI * 1.35);
@@ -642,7 +828,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           ctx.stroke();
         }
 
-        // Suspicious warning ring pulse
         if (n.suspicious && !n.blocked) {
           const warnPulse = 0.5 + 0.5 * Math.sin(t * 4);
           ctx.beginPath();
@@ -652,7 +837,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           ctx.stroke();
         }
 
-        // Center badge text
         ctx.font =
           n.kind === "host"
             ? '700 12px "JetBrains Mono", monospace'
@@ -662,7 +846,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         ctx.textBaseline = "middle";
         ctx.fillText(n.badge ?? "", n.x, n.y + 0.5);
 
-        // Node labels
         if (showLabelsRef.current || isFocused || isSelected || n.kind === "host") {
           ctx.font =
             n.kind === "host"
@@ -692,7 +875,6 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  // Coordinate conversions
   const screenToWorld = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
@@ -706,11 +888,12 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
     };
   };
 
-  const hitTestNode = (wx: number, wy: number): GraphNode | null => {
-    const nodes = graphRef.current.nodes;
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      const n = nodes[i];
-      if (Math.hypot(wx - n.x, wy - n.y) <= n.radius + 8) {
+  const hitTestNode = (wx: number, wy: number): AnimatedNode | null => {
+    const list = Array.from(animNodesRef.current.values());
+    for (let i = list.length - 1; i >= 0; i--) {
+      const n = list[i];
+      if (n.alpha < 0.15) continue;
+      if (Math.hypot(wx - n.x, wy - n.y) <= n.radius + 9) {
         return n;
       }
     }
@@ -736,8 +919,8 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         mode: "pan",
         startScreenX: e.clientX,
         startScreenY: e.clientY,
-        startCamX: cameraRef.current.x,
-        startCamY: cameraRef.current.y,
+        startCamX: cameraRef.current.targetX,
+        startCamY: cameraRef.current.targetY,
         moved: false,
       };
     }
@@ -756,19 +939,19 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       if (Math.hypot(dx, dy) > 4) drag.moved = true;
 
       if (drag.mode === "pan") {
-        cameraRef.current.x = drag.startCamX + dx;
-        cameraRef.current.y = drag.startCamY + dy;
+        cameraRef.current.targetX = drag.startCamX + dx;
+        cameraRef.current.targetY = drag.startCamY + dy;
       } else if (drag.mode === "node" && drag.nodeId) {
         const zoom = cameraRef.current.zoom;
-        customPosRef.current.set(drag.nodeId, {
-          x: drag.startCamX + dx / zoom,
-          y: drag.startCamY + dy / zoom,
-        });
-        // Update node position immediately for crisp dragging
-        const n = graphRef.current.nodes.find((item) => item.id === drag.nodeId);
+        const nx = drag.startCamX + dx / zoom;
+        const ny = drag.startCamY + dy / zoom;
+        customPosRef.current.set(drag.nodeId, { x: nx, y: ny });
+        const n = animNodesRef.current.get(drag.nodeId);
         if (n) {
-          n.x = drag.startCamX + dx / zoom;
-          n.y = drag.startCamY + dy / zoom;
+          n.x = nx;
+          n.y = ny;
+          n.targetX = nx;
+          n.targetY = ny;
         }
       }
       return;
@@ -801,22 +984,31 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.1 : 0.91;
-    const next = Math.min(2.1, Math.max(0.45, cameraRef.current.zoom * factor));
-    cameraRef.current.zoom = next;
-    setZoomPct(Math.round(next * 100));
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left - rect.width / 2;
+    const sy = e.clientY - rect.top - rect.height / 2;
+
+    const cam = cameraRef.current;
+    const factor = e.deltaY < 0 ? 1.14 : 0.88;
+    const nextZoom = Math.min(2.4, Math.max(0.45, cam.targetZoom * factor));
+    const ratio = nextZoom / cam.targetZoom;
+
+    // Cursor-anchored smooth zoom
+    cam.targetX = sx - (sx - cam.targetX) * ratio;
+    cam.targetY = sy - (sy - cam.targetY) * ratio;
+    cam.targetZoom = nextZoom;
+    setZoomPct(Math.round(nextZoom * 100));
   };
 
   const adjustZoom = (delta: number) => {
-    const next = Math.min(2.1, Math.max(0.45, cameraRef.current.zoom + delta));
-    cameraRef.current.zoom = next;
+    const next = Math.min(2.4, Math.max(0.45, cameraRef.current.targetZoom + delta));
+    cameraRef.current.targetZoom = next;
     setZoomPct(Math.round(next * 100));
   };
 
-  const hoveredNode = useMemo(
-    () => graph.nodes.find((n) => n.id === hoveredId) ?? null,
-    [graph.nodes, hoveredId]
-  );
+  const hoveredNode = hoveredId ? animNodesRef.current.get(hoveredId) ?? null : null;
 
   return (
     <div ref={containerRef} className="relative w-full h-full overflow-hidden select-none">
@@ -859,7 +1051,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         </button>
         <span className="w-px h-4 bg-slate-700/70" />
         <button
-          onClick={() => adjustZoom(-0.12)}
+          onClick={() => adjustZoom(-0.14)}
           title="Alejar"
           className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800/80 cursor-pointer"
         >
@@ -869,7 +1061,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           {zoomPct}%
         </span>
         <button
-          onClick={() => adjustZoom(0.12)}
+          onClick={() => adjustZoom(0.14)}
           title="Acercar"
           className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800/80 cursor-pointer"
         >
@@ -877,7 +1069,9 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         </button>
         <button
           onClick={() => {
-            cameraRef.current = { x: 0, y: 0, zoom: 0.92 };
+            cameraRef.current.targetX = 0;
+            cameraRef.current.targetY = 0;
+            cameraRef.current.targetZoom = 0.92;
             setZoomPct(92);
           }}
           title="Recentrar cámara"
@@ -910,7 +1104,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
             <span className="text-emerald-300">↑ {formatBps(hoveredNode.txBps)}</span>
           </div>
           <div className="text-[10px] text-slate-500 mt-1">
-            Clic para inspeccionar · Arrastra para mover
+            Clic para inspeccionar · Arrastra para fijar posición
           </div>
         </div>
       )}

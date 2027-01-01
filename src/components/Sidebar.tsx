@@ -99,7 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="text-sm font-semibold tracking-wide text-white flex items-center gap-1.5">
               NetPulse
               <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/60">
-                v0.2.1
+                v0.3.0
               </span>
             </div>
             <div className="text-[11px] text-slate-400">Live Network Map</div>

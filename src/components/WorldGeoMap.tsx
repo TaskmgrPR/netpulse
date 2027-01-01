@@ -1,5 +1,9 @@
 import React, { useMemo, useRef, useState } from "react";
 import { Crosshair, Globe2, Lock, Minus, Plus, ShieldAlert, Sparkles } from "lucide-react";
+import { geoGraticule10, geoInterpolate, geoNaturalEarth1, geoPath } from "d3-geo";
+import { feature } from "topojson-client";
+import type { Topology, GeometryCollection } from "topojson-specification";
+import countries50m from "world-atlas/countries-50m.json";
 import {
   EngineStatus,
   MapFilter,
@@ -18,11 +22,94 @@ interface WorldGeoMapProps {
   onSelect: (entity: SelectedEntity) => void;
 }
 
-// Project (lat, lon) onto 1000 x 500 tactical SVG canvas
-function project(lat: number, lon: number): { x: number; y: number } {
-  const x = ((lon + 180) / 360) * 1000;
-  const y = ((90 - lat) / 180) * 500;
-  return { x, y };
+const MAP_W = 1000;
+const MAP_H = 520;
+
+// Real Natural Earth 1:50m projection (100% offline bundled cartography!)
+const PROJECTION = geoNaturalEarth1().fitExtent(
+  [
+    [14, 14],
+    [MAP_W - 14, MAP_H - 14],
+  ],
+  { type: "Sphere" }
+);
+const GEO_PATH = geoPath(PROJECTION);
+const SPHERE_PATH = GEO_PATH({ type: "Sphere" }) ?? "";
+const GRATICULE_PATH = GEO_PATH(geoGraticule10()) ?? "";
+
+interface CountryFeature {
+  id: string;
+  name: string;
+  d: string;
+}
+
+// Precompute Natural Earth 1:50m country paths once at module load (instant render, zero per-frame cost!)
+const COUNTRIES: CountryFeature[] = (() => {
+  const topo = countries50m as unknown as Topology<{
+    countries: GeometryCollection<{ name?: string }>;
+  }>;
+  const fc = feature(topo, topo.objects.countries);
+  const out: CountryFeature[] = [];
+  for (const f of fc.features) {
+    const d = GEO_PATH(f);
+    if (!d) continue;
+    out.push({
+      id: String(f.id ?? out.length),
+      name: String(f.properties?.name ?? ""),
+      d,
+    });
+  }
+  return out;
+})();
+
+function projectLonLat(lon: number, lat: number): { x: number; y: number } {
+  const pt = PROJECTION([lon, lat]);
+  if (!pt) return { x: MAP_W / 2, y: MAP_H / 2 };
+  return { x: pt[0], y: pt[1] };
+}
+
+// Build a true geodesic great-circle path between origin & remote host on Natural Earth projection
+function buildGeodesicPath(
+  originLon: number,
+  originLat: number,
+  targetLon: number,
+  targetLat: number,
+  finalX: number,
+  finalY: number
+): string {
+  const interp = geoInterpolate([originLon, originLat], [targetLon, targetLat]);
+  const steps = 20;
+  const pts: Array<[number, number]> = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const [lon, lat] = interp(t);
+    const p = PROJECTION([lon, lat]);
+    if (!p) continue;
+    // Blend the last 25% smoothly into the spiderfy-separated marker position
+    if (i === steps) {
+      pts.push([finalX, finalY]);
+    } else if (t > 0.75) {
+      const blend = (t - 0.75) / 0.25;
+      const anchor = PROJECTION([targetLon, targetLat]) ?? p;
+      pts.push([
+        p[0] + (finalX - anchor[0]) * blend,
+        p[1] + (finalY - anchor[1]) * blend,
+      ]);
+    } else {
+      pts.push([p[0], p[1]]);
+    }
+  }
+  if (pts.length < 2) return "";
+  // Break path cleanly if crossing antimeridian (large horizontal jump)
+  let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+  for (let i = 1; i < pts.length; i++) {
+    const jump = Math.abs(pts[i][0] - pts[i - 1][0]);
+    d +=
+      jump > 350
+        ? ` M ${pts[i][0].toFixed(1)} ${pts[i][1].toFixed(1)}`
+        : ` L ${pts[i][0].toFixed(1)} ${pts[i][1].toFixed(1)}`;
+  }
+  return d;
 }
 
 // 100% offline approximate local origin inferred from OS timezone (zero network requests)
@@ -30,23 +117,23 @@ function inferOfflineOrigin(): { lat: number; lon: number; label: string } {
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
     const tzTable: Record<string, { lat: number; lon: number; label: string }> = {
-      "America/Puerto_Rico": { lat: 18.46, lon: -66.11, label: "PR" },
-      "America/Santo_Domingo": { lat: 18.48, lon: -69.93, label: "DO" },
-      "America/New_York": { lat: 40.71, lon: -74.01, label: "US-E" },
-      "America/Chicago": { lat: 41.88, lon: -87.63, label: "US-C" },
-      "America/Denver": { lat: 39.74, lon: -104.99, label: "US-M" },
-      "America/Los_Angeles": { lat: 34.05, lon: -118.24, label: "US-W" },
-      "America/Mexico_City": { lat: 19.43, lon: -99.13, label: "MX" },
-      "America/Bogota": { lat: 4.71, lon: -74.07, label: "CO" },
-      "America/Lima": { lat: -12.05, lon: -77.04, label: "PE" },
-      "America/Santiago": { lat: -33.45, lon: -70.66, label: "CL" },
-      "America/Argentina/Buenos_Aires": { lat: -34.6, lon: -58.38, label: "AR" },
-      "America/Sao_Paulo": { lat: -23.55, lon: -46.63, label: "BR" },
-      "Europe/Madrid": { lat: 40.42, lon: -3.7, label: "ES" },
-      "Europe/London": { lat: 51.51, lon: -0.13, label: "GB" },
-      "Europe/Paris": { lat: 48.86, lon: 2.35, label: "FR" },
-      "Europe/Berlin": { lat: 52.52, lon: 13.4, label: "DE" },
-      "Asia/Tokyo": { lat: 35.68, lon: 139.65, label: "JP" },
+      "America/Puerto_Rico": { lat: 18.4655, lon: -66.1057, label: "PR" },
+      "America/Santo_Domingo": { lat: 18.4861, lon: -69.9312, label: "DO" },
+      "America/New_York": { lat: 40.7128, lon: -74.006, label: "US-E" },
+      "America/Chicago": { lat: 41.8781, lon: -87.6298, label: "US-C" },
+      "America/Denver": { lat: 39.7392, lon: -104.9903, label: "US-M" },
+      "America/Los_Angeles": { lat: 34.0522, lon: -118.2437, label: "US-W" },
+      "America/Mexico_City": { lat: 19.4326, lon: -99.1332, label: "MX" },
+      "America/Bogota": { lat: 4.711, lon: -74.0721, label: "CO" },
+      "America/Lima": { lat: -12.0464, lon: -77.0428, label: "PE" },
+      "America/Santiago": { lat: -33.4489, lon: -70.6693, label: "CL" },
+      "America/Argentina/Buenos_Aires": { lat: -34.6037, lon: -58.3816, label: "AR" },
+      "America/Sao_Paulo": { lat: -23.5505, lon: -46.6333, label: "BR" },
+      "Europe/Madrid": { lat: 40.4168, lon: -3.7038, label: "ES" },
+      "Europe/London": { lat: 51.5072, lon: -0.1276, label: "GB" },
+      "Europe/Paris": { lat: 48.8566, lon: 2.3522, label: "FR" },
+      "Europe/Berlin": { lat: 52.52, lon: 13.405, label: "DE" },
+      "Asia/Tokyo": { lat: 35.6762, lon: 139.6503, label: "JP" },
     };
     if (tzTable[tz]) return tzTable[tz];
     if (tz.startsWith("Europe/")) return { lat: 48.86, lon: 8.68, label: "EU" };
@@ -59,35 +146,17 @@ function inferOfflineOrigin(): { lat: number; lon: number; label: string } {
   } catch {
     // ignore
   }
-  return { lat: 18.46, lon: -66.11, label: "LOCAL" };
+  return { lat: 18.4655, lon: -66.1057, label: "PR" };
 }
 
-// Stylized offline dark continent silhouettes (zero external tile dependencies)
-const CONTINENT_PATHS = [
-  // North America
-  "M 85 110 L 140 82 L 210 78 L 265 98 L 295 135 L 270 175 L 238 205 L 215 232 L 230 250 L 208 260 L 185 235 L 160 198 L 130 165 L 98 145 Z",
-  // Caribbean Islands
-  "M 278 214 L 296 218 L 294 224 L 276 220 Z",
-  "M 306 222 L 320 223 L 320 228 L 306 227 Z",
-  // South America
-  "M 248 265 L 288 268 L 328 302 L 345 342 L 322 390 L 294 438 L 274 446 L 262 408 L 254 358 L 240 315 Z",
-  // Greenland
-  "M 318 46 L 372 42 L 392 70 L 368 96 L 332 94 L 315 72 Z",
-  // Europe
-  "M 455 102 L 495 86 L 545 84 L 580 100 L 585 136 L 548 154 L 512 158 L 480 152 L 456 135 Z",
-  // UK & Ireland
-  "M 472 106 L 484 104 L 486 122 L 474 124 Z",
-  // Africa
-  "M 462 178 L 518 172 L 568 188 L 598 228 L 592 282 L 568 338 L 542 384 L 514 382 L 496 330 L 485 276 L 452 246 L 448 206 Z",
-  // Asia
-  "M 584 94 L 668 78 L 765 82 L 852 104 L 875 142 L 842 185 L 802 212 L 758 232 L 716 246 L 680 220 L 642 214 L 605 186 L 582 146 Z",
-  // Japan / Islands
-  "M 862 152 L 882 148 L 888 174 L 868 186 Z",
-  // SE Asia / Indonesia
-  "M 772 258 L 826 266 L 855 282 L 814 288 L 768 276 Z",
-  // Australia
-  "M 786 322 L 852 316 L 892 346 L 886 392 L 842 406 L 792 386 L 778 352 Z",
-];
+// Match GeoIP countryName to Natural Earth feature names for active country glow
+function normalizeCountryKey(name: string): string {
+  const n = name.toLowerCase();
+  if (n.includes("united states") || n.includes("north america")) return "united states of america";
+  if (n.includes("united kingdom")) return "united kingdom";
+  if (n.includes("korea")) return "south korea";
+  return n.replace(/\s*\(.*?\)\s*/g, "").trim();
+}
 
 interface PositionedHost {
   host: RemoteHostNode;
@@ -96,6 +165,7 @@ interface PositionedHost {
   x: number;
   y: number;
   wasSpread: boolean;
+  arcD: string;
 }
 
 export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
@@ -108,11 +178,12 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
 
-  // Camera state in SVG viewBox coordinates (zoom 1x -> 8x)
+  // Camera state in SVG viewBox coordinates (zoom 1x -> 12x!)
   const [zoom, setZoom] = useState<number>(1.0);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [spreadEnabled, setSpreadEnabled] = useState<boolean>(true);
   const [hoveredHostId, setHoveredHostId] = useState<string | null>(null);
+  const [hoveredCountry, setHoveredCountry] = useState<string | null>(null);
 
   const dragRef = useRef<{
     active: boolean;
@@ -136,7 +207,7 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
     const lat = snapshot?.localHost.lat ?? offlineOrigin.lat;
     const lon = snapshot?.localHost.lon ?? offlineOrigin.lon;
     const code = snapshot?.localHost.countryCode ?? offlineOrigin.label;
-    return { ...project(lat, lon), code };
+    return { ...projectLonLat(lon, lat), lat, lon, code };
   }, [snapshot, offlineOrigin]);
 
   const hosts = useMemo(() => {
@@ -157,71 +228,74 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
     });
   }, [snapshot, filter, searchQuery]);
 
-  // Anti-collision golden-angle spiderfy spreading for co-located hosts
+  // Highlight countries that have active connections on the Natural Earth map!
+  const activeCountryStatus = useMemo(() => {
+    const map = new Map<string, "active" | "blocked" | "suspicious">();
+    for (const h of hosts) {
+      const key = normalizeCountryKey(h.countryName);
+      if (!key) continue;
+      const cur = map.get(key);
+      if (h.blocked) {
+        map.set(key, "blocked");
+      } else if (h.reputation === "suspicious" && cur !== "blocked") {
+        map.set(key, "suspicious");
+      } else if (!cur) {
+        map.set(key, "active");
+      }
+    }
+    return map;
+  }, [hosts]);
+
+  // Anti-collision golden-angle spiderfy spreading + true geodesic curves
   const positionedHosts = useMemo<PositionedHost[]>(() => {
     const buckets = new Map<string, RemoteHostNode[]>();
     for (const h of hosts) {
       if (h.lat === undefined || h.lon === undefined) continue;
-      const p = project(h.lat, h.lon);
-      // Group points within ~10 SVG units (~3.6 degrees) into the same cluster
-      const key = `${Math.round(p.x / 10)}:${Math.round(p.y / 10)}`;
+      const p = projectLonLat(h.lon, h.lat);
+      const key = `${Math.round(p.x / 8)}:${Math.round(p.y / 8)}`;
       const arr = buckets.get(key) ?? [];
       arr.push(h);
       buckets.set(key, arr);
     }
 
     const out: PositionedHost[] = [];
-    const goldenAngle = 2.399963229728653; // ~137.5°
-    // Spread radius shrinks gently in world units as you zoom in so screen spacing stays clean
-    const scaleFactor = 1 / Math.pow(zoom, 0.52);
+    const goldenAngle = 2.399963229728653;
+    const scaleFactor = 1 / Math.pow(zoom, 0.58);
 
     for (const group of buckets.values()) {
-      // Deterministic ordering by IP so nodes never jump around between 1 Hz ticks
       group.sort((a, b) => a.ip.localeCompare(b.ip));
 
       group.forEach((h, idx) => {
-        const anchor = project(h.lat!, h.lon!);
-        if (!spreadEnabled || group.length === 1) {
-          out.push({
-            host: h,
-            anchorX: anchor.x,
-            anchorY: anchor.y,
-            x: anchor.x,
-            y: anchor.y,
-            wasSpread: false,
-          });
-          return;
+        const anchor = projectLonLat(h.lon!, h.lat!);
+        let x = anchor.x;
+        let y = anchor.y;
+        let wasSpread = false;
+
+        if (spreadEnabled && group.length > 1) {
+          const radius = (9 + Math.sqrt(idx + 1) * 9.5) * scaleFactor;
+          const angle = idx * goldenAngle - Math.PI / 2;
+          x = Math.min(MAP_W - 14, Math.max(14, anchor.x + Math.cos(angle) * radius));
+          y = Math.min(MAP_H - 14, Math.max(14, anchor.y + Math.sin(angle) * radius));
+          wasSpread = true;
         }
 
-        const radius = (12 + Math.sqrt(idx + 1) * 11.5) * scaleFactor;
-        const angle = idx * goldenAngle - Math.PI / 2;
-        const x = Math.min(985, Math.max(15, anchor.x + Math.cos(angle) * radius));
-        const y = Math.min(485, Math.max(15, anchor.y + Math.sin(angle) * radius));
-
-        out.push({
-          host: h,
-          anchorX: anchor.x,
-          anchorY: anchor.y,
-          x,
-          y,
-          wasSpread: true,
-        });
+        const arcD = buildGeodesicPath(origin.lon, origin.lat, h.lon!, h.lat!, x, y);
+        out.push({ host: h, anchorX: anchor.x, anchorY: anchor.y, x, y, wasSpread, arcD });
       });
     }
 
     return out;
-  }, [hosts, spreadEnabled, zoom]);
+  }, [hosts, spreadEnabled, zoom, origin.lon, origin.lat]);
 
   const selectedRemoteId = selected?.kind === "remote" ? selected.id : null;
 
-  // Compute clamped SVG viewBox from pan & zoom
-  const vbW = 1000 / zoom;
-  const vbH = 500 / zoom;
-  const vbX = Math.max(-120, Math.min(1000 - vbW + 120, (1000 - vbW) / 2 - pan.x));
-  const vbY = Math.max(-80, Math.min(500 - vbH + 80, (500 - vbH) / 2 - pan.y));
+  const vbW = MAP_W / zoom;
+  const vbH = MAP_H / zoom;
+  const vbX = Math.max(-100, Math.min(MAP_W - vbW + 100, (MAP_W - vbW) / 2 - pan.x));
+  const vbY = Math.max(-60, Math.min(MAP_H - vbH + 60, (MAP_H - vbH) / 2 - pan.y));
 
-  // Inverse scale for crisp strokes, dots & labels at any zoom level
-  const invScale = 1 / Math.pow(zoom, 0.72);
+  // Inverse scale for crisp strokes, dots & labels at any zoom up to 1200%
+  const invScale = 1 / Math.pow(zoom, 0.78);
 
   const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
     e.preventDefault();
@@ -231,15 +305,14 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
     const relX = (e.clientX - rect.left) / rect.width;
     const relY = (e.clientY - rect.top) / rect.height;
 
-    const factor = e.deltaY < 0 ? 1.25 : 0.8;
-    const nextZoom = Math.min(8, Math.max(1, zoom * factor));
+    const factor = e.deltaY < 0 ? 1.28 : 0.78;
+    const nextZoom = Math.min(12, Math.max(1, zoom * factor));
     if (nextZoom === zoom) return;
 
-    // Keep point under mouse cursor stationary while zooming
     const worldX = vbX + relX * vbW;
     const worldY = vbY + relY * vbH;
-    const nextVbW = 1000 / nextZoom;
-    const nextVbH = 500 / nextZoom;
+    const nextVbW = MAP_W / nextZoom;
+    const nextVbH = MAP_H / nextZoom;
     const nextVbX = worldX - relX * nextVbW;
     const nextVbY = worldY - relY * nextVbH;
 
@@ -248,8 +321,8 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
       setPan({ x: 0, y: 0 });
     } else {
       setPan({
-        x: (1000 - nextVbW) / 2 - nextVbX,
-        y: (500 - nextVbH) / 2 - nextVbY,
+        x: (MAP_W - nextVbW) / 2 - nextVbX,
+        y: (MAP_H - nextVbH) / 2 - nextVbY,
       });
     }
   };
@@ -285,7 +358,7 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
   };
 
   const adjustZoom = (mult: number) => {
-    const next = Math.min(8, Math.max(1, zoom * mult));
+    const next = Math.min(12, Math.max(1, zoom * mult));
     setZoom(next);
     if (next <= 1.01) setPan({ x: 0, y: 0 });
   };
@@ -298,11 +371,11 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
   const mmdbLoaded = Boolean(engineStatus?.geoipLoaded);
 
   return (
-    <div className="relative w-full h-full flex flex-col bg-[#060910] overflow-hidden select-none">
+    <div className="relative w-full h-full flex flex-col bg-[#05080F] overflow-hidden select-none">
       {/* Header badge (Top-Left) */}
       <div className="absolute top-3.5 left-4 z-10 flex flex-wrap items-center gap-2.5 px-3 py-1.5 rounded-xl glass-panel text-xs">
         <Globe2 className="w-4 h-4 text-cyan-400" />
-        <span className="font-medium text-slate-200">Mapa Global de Conexiones</span>
+        <span className="font-medium text-slate-200">Mapa Mundial GeoIP (Natural Earth 1:50m)</span>
         <span className="text-slate-500">·</span>
         <span className="font-mono-num text-cyan-300">{hosts.length} destinos</span>
         <span className="text-slate-500">·</span>
@@ -311,12 +384,18 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
           title={
             mmdbLoaded
               ? "Usando base local MaxMind/DB-IP .mmdb (100% offline, cero fugas de IP)"
-              : "100% Offline con base integrada de prefijos. Opcional: coloca GeoLite2-City.mmdb en %APPDATA%\\NetPulse\\geoip\\ o ~/.config/netpulse/geoip/ para precision por ciudad."
+              : "100% Offline con base integrada de prefijos. Coloca GeoLite2-City.mmdb en %APPDATA%\\NetPulse\\geoip\\ o ~/.config/netpulse/geoip/ para precision exacta por ciudad."
           }
         >
           <Lock className="w-3 h-3" />
           {mmdbLoaded ? "100% Offline · MMDB" : "100% Offline · Prefix DB"}
         </span>
+        {hoveredCountry && (
+          <>
+            <span className="text-slate-500">·</span>
+            <span className="text-slate-200 font-medium">{hoveredCountry}</span>
+          </>
+        )}
       </div>
 
       {/* Zoom & Declutter Controls (Top-Right) */}
@@ -335,18 +414,18 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
         </button>
         <span className="w-px h-4 bg-slate-700/70" />
         <button
-          onClick={() => adjustZoom(0.75)}
+          onClick={() => adjustZoom(0.72)}
           title="Alejar mapa"
           className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800/80 cursor-pointer"
         >
           <Minus className="w-3.5 h-3.5" />
         </button>
-        <span className="font-mono-num text-[11px] text-slate-200 min-w-[44px] text-center">
+        <span className="font-mono-num text-[11px] text-slate-200 min-w-[46px] text-center">
           {Math.round(zoom * 100)}%
         </span>
         <button
-          onClick={() => adjustZoom(1.35)}
-          title="Acercar mapa (rueda del mouse)"
+          onClick={() => adjustZoom(1.4)}
+          title="Acercar mapa (hasta 1200%)"
           className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800/80 cursor-pointer"
         >
           <Plus className="w-3.5 h-3.5" />
@@ -360,7 +439,7 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
         </button>
       </div>
 
-      {/* Main Interactive Zoom/Pan SVG Map */}
+      {/* Main Interactive Zoom/Pan Natural Earth SVG Map */}
       <div className="flex-1 relative overflow-hidden">
         <svg
           ref={svgRef}
@@ -373,69 +452,75 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
-          onMouseLeave={handleMouseUp}
+          onMouseLeave={() => {
+            handleMouseUp();
+            setHoveredCountry(null);
+          }}
         >
           <defs>
-            <radialGradient id="worldGlow" cx="50%" cy="50%" r="55%">
-              <stop offset="0%" stopColor="#0E1A30" stopOpacity="0.9" />
-              <stop offset="100%" stopColor="#060910" stopOpacity="0" />
+            <radialGradient id="oceanGrad" cx="50%" cy="46%" r="60%">
+              <stop offset="0%" stopColor="#0C172B" />
+              <stop offset="70%" stopColor="#070D19" />
+              <stop offset="100%" stopColor="#04070D" />
             </radialGradient>
-            <filter id="neonBlur" x="-30%" y="-30%" width="160%" height="160%">
-              <feGaussianBlur stdDeviation="2.2" result="blur" />
-              <feMerge>
-                <feMergeNode in="blur" />
-                <feMergeNode in="SourceGraphic" />
-              </feMerge>
-            </filter>
           </defs>
 
-          <rect x="-200" y="-120" width="1400" height="740" fill="url(#worldGlow)" />
+          {/* Globe Ocean Sphere */}
+          <path
+            d={SPHERE_PATH}
+            fill="url(#oceanGrad)"
+            stroke="rgba(56, 189, 248, 0.22)"
+            strokeWidth={0.9 * invScale}
+          />
 
-          {/* Graticule grid */}
-          {[50, 100, 150, 200, 250, 300, 350, 400, 450].map((y) => (
-            <line
-              key={`lat-${y}`}
-              x1={0}
-              y1={y}
-              x2={1000}
-              y2={y}
-              stroke="rgba(148,163,184,0.06)"
-              strokeWidth={0.8 * invScale}
-              strokeDasharray={y === 250 ? `${4 * invScale} ${4 * invScale}` : `${2 * invScale} ${6 * invScale}`}
-            />
-          ))}
-          {[125, 250, 375, 500, 625, 750, 875].map((x) => (
-            <line
-              key={`lon-${x}`}
-              x1={x}
-              y1={0}
-              x2={x}
-              y2={500}
-              stroke="rgba(148,163,184,0.055)"
-              strokeWidth={0.8 * invScale}
-              strokeDasharray={`${2 * invScale} ${6 * invScale}`}
-            />
-          ))}
+          {/* Real Latitude / Longitude Graticule */}
+          <path
+            d={GRATICULE_PATH}
+            fill="none"
+            stroke="rgba(148, 163, 184, 0.08)"
+            strokeWidth={0.55 * invScale}
+          />
 
-          {/* Continents */}
+          {/* Real Natural Earth 1:50m Countries & Coastlines */}
           <g>
-            {CONTINENT_PATHS.map((d, i) => (
-              <path
-                key={i}
-                d={d}
-                fill="#11192A"
-                stroke="rgba(56, 189, 248, 0.24)"
-                strokeWidth={1.1 * invScale}
-              />
-            ))}
+            {COUNTRIES.map((c) => {
+              const status = activeCountryStatus.get(c.name.toLowerCase());
+              const isHov = hoveredCountry === c.name;
+              const fill =
+                status === "blocked"
+                  ? "rgba(244, 63, 94, 0.22)"
+                  : status === "suspicious"
+                    ? "rgba(245, 158, 11, 0.20)"
+                    : status === "active"
+                      ? "rgba(34, 211, 238, 0.16)"
+                      : isHov
+                        ? "#182742"
+                        : "#10192B";
+              const stroke =
+                status === "blocked"
+                  ? "rgba(244, 63, 94, 0.55)"
+                  : status === "active"
+                    ? "rgba(56, 189, 248, 0.48)"
+                    : isHov
+                      ? "rgba(125, 211, 252, 0.45)"
+                      : "rgba(56, 189, 248, 0.19)";
+
+              return (
+                <path
+                  key={c.id}
+                  d={c.d}
+                  fill={fill}
+                  stroke={stroke}
+                  strokeWidth={(status || isHov ? 0.8 : 0.45) * invScale}
+                  onMouseEnter={() => setHoveredCountry(c.name)}
+                />
+              );
+            })}
           </g>
 
-          {/* Curved GeoIP Arcs */}
-          {positionedHosts.map(({ host: h, x, y, anchorX, anchorY, wasSpread }) => {
-            const mx = (origin.x + x) / 2;
-            const dist = Math.hypot(x - origin.x, y - origin.y);
-            const my = Math.min(origin.y, y) - Math.min(95, dist * 0.25);
-            const pathD = `M ${origin.x} ${origin.y} Q ${mx} ${my} ${x} ${y}`;
+          {/* True Geodesic Great-Circle Arcs */}
+          {positionedHosts.map(({ host: h, x, y, anchorX, anchorY, wasSpread, arcD }) => {
+            if (!arcD) return null;
             const isSel = selectedRemoteId === h.id || hoveredHostId === h.id;
             const hasFocus = Boolean(selectedRemoteId || hoveredHostId);
             const strokeColor = h.blocked
@@ -446,29 +531,28 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
 
             return (
               <g key={`arc-${h.id}`}>
-                {/* Subtle stem line to true geographic city anchor when spread */}
                 {wasSpread && (
                   <line
                     x1={anchorX}
                     y1={anchorY}
                     x2={x}
                     y2={y}
-                    stroke="rgba(148, 163, 184, 0.28)"
-                    strokeWidth={0.8 * invScale}
+                    stroke="rgba(148, 163, 184, 0.36)"
+                    strokeWidth={0.75 * invScale}
                     strokeDasharray={`${2 * invScale} ${2 * invScale}`}
                   />
                 )}
                 <path
-                  d={pathD}
+                  d={arcD}
                   fill="none"
                   stroke={strokeColor}
-                  strokeOpacity={isSel ? 0.95 : hasFocus ? 0.16 : 0.42}
-                  strokeWidth={(isSel ? 2.4 : 1.25) * invScale}
+                  strokeOpacity={isSel ? 0.96 : hasFocus ? 0.15 : 0.52}
+                  strokeWidth={(isSel ? 2.1 : 1.1) * invScale}
                   strokeDasharray={h.blocked ? `${5 * invScale} ${4 * invScale}` : undefined}
                 />
                 {!h.blocked && h.rxBps + h.txBps > 0 && (!hasFocus || isSel) && (
-                  <circle r={2.6 * invScale} fill="#67E8F9">
-                    <animateMotion dur="2.8s" repeatCount="indefinite" path={pathD} />
+                  <circle r={2.3 * invScale} fill="#67E8F9">
+                    <animateMotion dur="2.6s" repeatCount="indefinite" path={arcD} />
                   </circle>
                 )}
               </g>
@@ -482,28 +566,29 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
               if (!dragRef.current.moved) onSelect({ kind: "host" });
             }}
           >
-            <circle cx={origin.x} cy={origin.y} r={12 * invScale} fill="rgba(16,185,129,0.22)" />
+            <circle cx={origin.x} cy={origin.y} r={11 * invScale} fill="rgba(16,185,129,0.24)" />
             <circle
               cx={origin.x}
               cy={origin.y}
-              r={5 * invScale}
+              r={4.5 * invScale}
               fill="#10B981"
               stroke="#ECFDF5"
-              strokeWidth={1.4 * invScale}
+              strokeWidth={1.3 * invScale}
             />
             <text
               x={origin.x}
-              y={origin.y + 15 * invScale}
+              y={origin.y + 13 * invScale}
               textAnchor="middle"
               fill="#A7F3D0"
-              fontSize={9.5 * invScale}
+              fontSize={8.5 * invScale}
               fontFamily="JetBrains Mono, monospace"
+              fontWeight="600"
             >
               TU PC ({origin.code})
             </text>
           </g>
 
-          {/* Remote Host Nodes */}
+          {/* Remote Host Markers */}
           {positionedHosts.map(({ host: h, x, y }, idx) => {
             const isSel = selectedRemoteId === h.id;
             const isHov = hoveredHostId === h.id;
@@ -514,8 +599,7 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
                 ? "#F59E0B"
                 : "#38BDF8";
 
-            // Show all labels when zoomed > 1.7x, or focused, or top 10 busiest at 1x
-            const showLabel = isFocused || zoom >= 1.7 || idx < 10;
+            const showLabel = isFocused || zoom >= 1.8 || idx < 10;
 
             return (
               <g
@@ -531,40 +615,41 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
                 <circle
                   cx={x}
                   cy={y}
-                  r={(isFocused ? 13 : 8.5) * invScale}
+                  r={(isFocused ? 11.5 : 7.5) * invScale}
                   fill={dotColor}
-                  fillOpacity={isFocused ? 0.34 : 0.16}
+                  fillOpacity={isFocused ? 0.36 : 0.18}
                 />
                 <circle
                   cx={x}
                   cy={y}
-                  r={(isFocused ? 5.2 : 3.8) * invScale}
+                  r={(isFocused ? 4.6 : 3.3) * invScale}
                   fill={dotColor}
                   stroke="#F8FAFC"
-                  strokeWidth={(isFocused ? 1.6 : 0.9) * invScale}
+                  strokeWidth={(isFocused ? 1.4 : 0.85) * invScale}
                 />
                 {showLabel && (
                   <g pointerEvents="none">
                     <text
                       x={x}
-                      y={y - 8 * invScale}
+                      y={y - 7.5 * invScale}
                       textAnchor="middle"
-                      fill={isFocused ? "#FFFFFF" : "#CBD5E1"}
-                      fontSize={(isFocused ? 10.5 : 9) * invScale}
+                      fill={isFocused ? "#FFFFFF" : "#E2E8F0"}
+                      fontSize={(isFocused ? 9.8 : 8.4) * invScale}
                       fontFamily="Inter, sans-serif"
                       fontWeight={isFocused ? "600" : "500"}
                     >
                       {h.org?.split(" ")[0] || shortenHostname(h.hostname, h.ip)}
                     </text>
-                    {(isFocused || zoom >= 2.4) && (
+                    {(isFocused || zoom >= 2.2) && (
                       <text
                         x={x}
-                        y={y + 12 * invScale}
+                        y={y + 11 * invScale}
                         textAnchor="middle"
                         fill="#94A3B8"
-                        fontSize={8 * invScale}
+                        fontSize={7.4 * invScale}
                         fontFamily="JetBrains Mono, monospace"
                       >
+                        {h.city ? `${h.city} · ` : ""}
                         {h.ip}
                       </text>
                     )}
@@ -575,9 +660,8 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
           })}
         </svg>
 
-        {/* Subtle zoom hint */}
         <div className="pointer-events-none absolute bottom-2 left-4 text-[10px] text-slate-500">
-          Rueda del mouse para hacer zoom · Arrastra para mover · Clic en cualquier nodo para inspeccionar
+          Rueda del mouse para hacer zoom (hasta 1200%) · Arrastra para explorar · Clic en un destino para enfocar
         </div>
       </div>
 
@@ -590,12 +674,11 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
               key={`pill-${h.id}`}
               onClick={() => {
                 onSelect({ kind: "remote", id: h.id });
-                // Gently focus camera onto this host if zoomed or on click
                 if (h.lat !== undefined && h.lon !== undefined) {
-                  const p = project(h.lat, h.lon);
-                  const targetZoom = Math.max(zoom, 2.4);
+                  const p = projectLonLat(h.lon, h.lat);
+                  const targetZoom = Math.max(zoom, 3.2);
                   setZoom(targetZoom);
-                  setPan({ x: 500 - p.x, y: 250 - p.y });
+                  setPan({ x: MAP_W / 2 - p.x, y: MAP_H / 2 - p.y });
                 }
               }}
               className={`shrink-0 flex items-center gap-2.5 px-3 py-1.5 rounded-xl border text-left transition-all cursor-pointer ${
