@@ -2,6 +2,7 @@ import React from "react";
 import {
   Bell,
   Globe2,
+  Home,
   Laptop,
   Minimize2,
   Network,
@@ -54,40 +55,45 @@ export const Sidebar: React.FC<SidebarProps> = ({
     badgeTone?: "cyan" | "amber" | "rose" | "indigo" | "emerald";
   }> = [
     {
+      id: "home",
+      label: t.navHome,
+      icon: <Home className="w-[18px] h-[18px]" />,
+    },
+    {
       id: "topology",
       label: t.navTopology,
-      icon: <Network className="w-5 h-5" />,
+      icon: <Network className="w-[18px] h-[18px]" />,
     },
     {
       id: "world",
       label: t.navWorld,
-      icon: <Globe2 className="w-5 h-5" />,
-    },
-    {
-      id: "apps",
-      label: t.navApps,
-      icon: <Shield className="w-5 h-5" />,
-      badge: blockedCount > 0 ? blockedCount : appCount,
-      badgeTone: blockedCount > 0 ? "rose" : "cyan",
+      icon: <Globe2 className="w-[18px] h-[18px]" />,
     },
     {
       id: "shield",
       label: t.navShield,
-      icon: <ShieldCheck className="w-5 h-5" />,
+      icon: <ShieldCheck className="w-[18px] h-[18px]" />,
       badge: shieldBlockedCount > 0 ? shieldBlockedCount : undefined,
       badgeTone: shieldEnabled ? "emerald" : "amber",
     },
     {
+      id: "apps",
+      label: t.navApps,
+      icon: <Shield className="w-[18px] h-[18px]" />,
+      badge: blockedCount > 0 ? blockedCount : appCount,
+      badgeTone: blockedCount > 0 ? "rose" : "cyan",
+    },
+    {
       id: "lan",
       label: t.navLan,
-      icon: <Wifi className="w-5 h-5" />,
+      icon: <Wifi className="w-[18px] h-[18px]" />,
       badge: lanCount,
       badgeTone: "indigo",
     },
     {
       id: "alerts",
       label: t.navAlerts,
-      icon: <Bell className="w-5 h-5" />,
+      icon: <Bell className="w-[18px] h-[18px]" />,
       badge: alertCount,
       badgeTone: alertCount > 0 ? "amber" : undefined,
     },
@@ -112,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         : "bg-cyan-500/15 text-cyan-300 border-cyan-500/30";
 
   return (
-    <aside className="w-[74px] lg:w-[224px] shrink-0 h-full glass-panel border-y-0 border-l-0 flex flex-col justify-between py-4 px-2.5 lg:px-3.5 select-none z-20">
+    <aside className="w-[74px] lg:w-[228px] shrink-0 h-full bg-[#0C0D10] border-r border-white/[0.07] flex flex-col justify-between py-4 px-2.5 lg:px-3.5 select-none z-20">
       <div>
         {/* Brand: LumenVein 3D Emblem + Custom Geometric Wordmark */}
         <div className="flex items-center gap-2.5 px-1 mb-7">
@@ -151,21 +157,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 key={item.id}
                 onClick={() => onChangeView(item.id)}
                 title={item.label}
-                className={`group relative flex items-center justify-center lg:justify-between gap-3 px-2.5 lg:px-3 py-2.5 rounded-xl text-sm font-medium transition-all cursor-pointer ${
+                className={`group relative flex items-center justify-center lg:justify-between gap-3 px-2.5 lg:px-3 py-2.5 rounded-xl text-[13px] font-medium transition-all duration-150 cursor-pointer ${
                   active
-                    ? "bg-cyan-500/12 text-white border border-cyan-400/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
-                    : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/45 border border-transparent"
+                    ? "bg-[#151820] text-[#F7F8F8] border border-white/[0.11] shadow-[0_6px_18px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.07)]"
+                    : "text-[#8A8F98] hover:text-[#F7F8F8] hover:bg-white/[0.04] border border-transparent"
                 }`}
               >
                 {active && (
-                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-5 rounded-r-full bg-cyan-400 shadow-[0_0_10px_#22D3EE]" />
+                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-r-full bg-cyan-400 shadow-[0_0_10px_#22D3EE]" />
                 )}
                 <div className="flex items-center gap-3">
                   <span
                     className={
                       active
                         ? "text-cyan-300"
-                        : "text-slate-400 group-hover:text-slate-200"
+                        : "text-[#717680] group-hover:text-[#D5D9E0] transition-colors"
                     }
                   >
                     {item.icon}

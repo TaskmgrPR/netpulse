@@ -23,6 +23,7 @@
 
 ## Key Features / Características
 
+- **Linear-Inspired Bento Home & Design System (`DESIGN.md`):** calm `#08090A` / `#111317` dark charcoal hierarchy with LumenVein's reserved Electric Cyan (`#22D3EE`) brand accent, soft dark neumorphism (zero `backdrop-filter: blur` GPU overhead), Crossfade tab transitions, and mechanical **Number Odometer** counters (daily-resetting `Blocked Today` + live Shield KPIs).
 - **Interactive 60fps Network Map (High-DPI Canvas 2D):** live topology `Your PC → Applications → Remote Hosts (GeoIP) + LAN Devices` with persistent angular positions (no per-second jumping), pan, zoom, node dragging, 3.8s grace period, and animated traffic packets.
 - **Exact Per-Socket Accounting via Windows ETW Kernel (`LIVE · ETW`):** when running as Administrator on Windows, LumenVein opens a dedicated `EVENT_TRACE_SYSTEM_LOGGER_MODE` (`NetPulseEtwNet`) session with `EVENT_TRACE_FLAG_NETWORK_TCPIP` to measure **real per-socket TCP/UDP/QUIC `rxBps`/`txBps` without disk I/O contamination** and capture real remote destinations for UDP traffic (QUIC, DNS, VoIP, games), with guaranteed cleanup on exit.
 - **100% Offline World GeoIP Map (Natural Earth 1:50m):** embedded vector cartography (`world-atlas` + `d3-geo`), geodesic arcs, up to **1200% zoom**, anti-overlap *spiderfy*, and manual **Local Pin** picker. **Zero outbound HTTP calls** — never sends your IPs to external services.
@@ -104,6 +105,7 @@ cd src-tauri && cargo test --lib
 ---
 
 ## Architecture & Docs
+- [`DESIGN.md`](./DESIGN.md) — Linear-inspired dark design system, color tokens, soft neumorphism & motion rules
 - [`SPEC.md`](./SPEC.md) — Visual design and architecture overview
 - [`CONTRACT.md`](./CONTRACT.md) — Shared IPC contract (`netpulse://snapshot`, `netpulse://alert`, Tauri commands)
 - [`CLAUDE.md`](./CLAUDE.md) — Native Rust backend guide (Windows + Linux)

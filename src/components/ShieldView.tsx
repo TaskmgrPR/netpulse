@@ -18,6 +18,7 @@ import {
 import { useI18n } from "../i18n";
 import { ShieldCategories, ShieldStatus } from "../types/telemetry";
 import { formatClockTime } from "../utils/format";
+import { NumberOdometer } from "./NumberOdometer";
 
 interface ShieldViewProps {
   status: ShieldStatus | null;
@@ -177,7 +178,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                   Restauración de DNS pendiente de una sesión anterior
                 </div>
                 <div className="text-[11px] text-amber-100/80 mt-0.5">
-                  Si el PC se apagó con el Escudo activo, ejecuta NetPulse como Administrador/sudo y pulsa Restaurar DNS para devolver tu configuración original.
+                  Si el PC se apagó con el Escudo activo, ejecuta LumenVein como Administrador/sudo y pulsa Restaurar DNS para devolver tu configuración original.
                 </div>
               </div>
             </div>
@@ -198,7 +199,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
         )}
 
         {/* Hero Card */}
-        <div className="p-5 rounded-2xl glass-panel border border-slate-800/80 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="p-5 rounded-2xl bento-card-static flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex items-start gap-4">
             <div
               className={`w-12 h-12 rounded-2xl flex items-center justify-center border shrink-0 ${
@@ -250,14 +251,24 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                   <Lock className="w-3 h-3" /> 100% Offline
                 </span>
                 <span>·</span>
-                <span>
-                  {totalLoadedDomains.toLocaleString()}{" "}
-                  {isEn ? "active domains" : "dominios activos"}
+                <span className="inline-flex items-center gap-1">
+                  <NumberOdometer
+                    value={totalLoadedDomains}
+                    variant="inline"
+                    size="sm"
+                    toneClassName="text-[#E2E6ED]"
+                  />
+                  <span>{isEn ? "active domains" : "dominios activos"}</span>
                 </span>
                 <span>·</span>
-                <span>
-                  {status.totalQueriesSeen.toLocaleString()}{" "}
-                  {isEn ? "queries seen" : "consultas vistas"}
+                <span className="inline-flex items-center gap-1">
+                  <NumberOdometer
+                    value={status.totalQueriesSeen}
+                    variant="inline"
+                    size="sm"
+                    toneClassName="text-[#E2E6ED]"
+                  />
+                  <span>{isEn ? "queries seen" : "consultas vistas"}</span>
                 </span>
                 <span>·</span>
                 <span>Upstream: {status.upstreamDns}</span>
@@ -334,27 +345,44 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
               <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-200">
                 chrome://settings/security
               </code>{" "}
-              y desactiva <strong>«Usar DNS seguro»</strong> para que todo pase por NetPulse Shield.
+              y desactiva <strong>«Usar DNS seguro»</strong> para que todo pase por LumenVein Shield.
             </div>
           </div>
         )}
 
-        {/* Live Counter KPI Row */}
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-          <div className="col-span-2 lg:col-span-1 p-4 rounded-2xl bg-gradient-to-br from-rose-500/18 via-slate-900/90 to-slate-900/90 border border-rose-400/35">
-            <div className="text-[11px] text-rose-200/80 font-medium">
-              {isEn ? "Total Blocked" : "Total Bloqueados"}
+        {/* Live Counter KPI Row (Mechanical Number Odometer) */}
+        <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
+          <div className="col-span-2 p-4 rounded-2xl bento-card border-cyan-400/20 flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] text-[#C8CDD6] font-medium">
+                {isEn ? "Blocked Today (Resets 00:00)" : "Bloqueados Hoy (Reinicio 00:00)"}
+              </div>
+              <button
+                onClick={onResetStats}
+                className="inline-flex items-center gap-1 text-[10px] text-[#8A8F98] hover:text-[#F7F8F8] cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-3 h-3" />
+                {isEn ? "Reset" : "Reiniciar"}
+              </button>
             </div>
-            <div className="text-3xl font-bold font-mono-num text-white mt-1">
-              {status.totalBlocked.toLocaleString()}
+            <div className="mt-2.5">
+              <NumberOdometer
+                value={status.blockedToday}
+                minDigits={5}
+                variant="drum"
+                size="md"
+                cyanAccent
+              />
             </div>
-            <button
-              onClick={onResetStats}
-              className="mt-2 inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200 cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3" />
-              {isEn ? "Reset" : "Reiniciar"}
-            </button>
+            <div className="mt-2 flex items-center gap-2 text-[11px] text-[#8A8F98]">
+              <span>{isEn ? "All-time total:" : "Total acumulado:"}</span>
+              <NumberOdometer
+                value={status.totalBlocked}
+                variant="inline"
+                size="sm"
+                toneClassName="text-rose-300"
+              />
+            </div>
           </div>
 
           <CounterCard
@@ -593,7 +621,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
               <div className="text-xs text-slate-500 py-8 text-center">
                 {status.enabled
                   ? "Esperando consultas DNS... Navega en Chrome o Firefox para verlas en tiempo real aquí."
-                  : "Activa NetPulse Shield arriba para inspeccionar y filtrar consultas DNS en tiempo real."}
+                  : "Activa LumenVein Shield arriba para inspeccionar y filtrar consultas DNS en tiempo real."}
               </div>
             ) : (
               <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
@@ -650,10 +678,10 @@ const CounterCard: React.FC<{ label: string; value: number; tone: string }> = ({
   value,
   tone,
 }) => (
-  <div className="p-4 rounded-2xl glass-card">
-    <div className="text-[11px] text-slate-400">{label}</div>
-    <div className={`text-2xl font-bold font-mono-num mt-1 ${tone}`}>
-      {value.toLocaleString()}
+  <div className="p-4 rounded-2xl bento-card flex flex-col justify-between">
+    <div className="text-[11px] text-[#8A8F98]">{label}</div>
+    <div className="mt-2">
+      <NumberOdometer value={value} variant="inline" size="lg" toneClassName={tone} />
     </div>
   </div>
 );

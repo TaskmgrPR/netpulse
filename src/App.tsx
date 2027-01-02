@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { HomeView } from "./components/HomeView";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { LumenVeinSplash } from "./components/LumenVeinBrand";
 import { NetworkMapCanvas } from "./components/NetworkMapCanvas";
@@ -59,7 +60,7 @@ export const App: React.FC = () => {
   const [minimizeToTray, setMinimizeToTray] = useState<boolean>(false);
   const [trayAvailable, setTrayAvailable] = useState<boolean>(true);
 
-  const [viewMode, setViewMode] = useState<ViewMode>("topology");
+  const [viewMode, setViewMode] = useState<ViewMode>("home");
   const [filter, setFilter] = useState<MapFilter>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selected, setSelected] = useState<SelectedEntity>(null);
@@ -322,7 +323,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="w-screen h-screen flex bg-[#070A10] text-slate-100 overflow-hidden">
+    <div className="w-screen h-screen flex bg-[#08090A] text-[#F7F8F8] overflow-hidden">
       <LumenVeinSplash visible={showSplash} onFinish={() => setShowSplash(false)} />
 
       <Sidebar
@@ -356,81 +357,97 @@ export const App: React.FC = () => {
         <div className="flex-1 flex min-h-0 overflow-hidden relative">
           <main className="flex-1 flex flex-col min-w-0 h-full overflow-hidden relative">
             <div className="flex-1 min-h-0 relative overflow-hidden">
-              {viewMode === "topology" && (
-                <NetworkMapCanvas
-                  snapshot={snapshot}
-                  filter={filter}
-                  searchQuery={searchQuery}
-                  selected={selected}
-                  onSelect={setSelected}
-                  resetSignal={resetSignal}
-                />
-              )}
-              {viewMode === "world" && (
-                <WorldGeoMap
-                  snapshot={snapshot}
-                  engineStatus={engineStatus}
-                  filter={filter}
-                  searchQuery={searchQuery}
-                  selected={selected}
-                  onSelect={setSelected}
-                />
-              )}
-              {viewMode === "apps" && (
-                <AppsView
-                  snapshot={snapshot}
-                  searchQuery={searchQuery}
-                  onSelect={setSelected}
-                  onToggleAppPolicy={handleToggleAppPolicy}
-                  firewallHistory={firewallHistory}
-                  osRules={osRules}
-                  loadingOsRules={loadingOsRules}
-                  onRefreshOsRules={() => void refreshOsRules()}
-                  onRemoveOsNetpulseRule={(name) => void handleRemoveOsNetpulseRule(name)}
-                  onQuickUnblockHistoryEntry={(entry) => void handleQuickUnblockHistoryEntry(entry)}
-                  onClearFirewallHistory={() => void handleClearFirewallHistory()}
-                />
-              )}
-              {viewMode === "shield" && (
-                <ShieldView
-                  status={shieldStatus}
-                  toggling={togglingShield}
-                  restoringDns={restoringDns}
-                  reloadingLists={reloadingLists}
-                  onToggleEnabled={(en) => void handleToggleShieldEnabled(en)}
-                  onRestoreSystemDns={() => void handleRestoreSystemDns()}
-                  onUpdateCategories={(cats) => void handleUpdateShieldCategories(cats)}
-                  onAddCustomDomain={handleAddShieldCustomDomain}
-                  onRemoveCustomDomain={handleRemoveShieldCustomDomain}
-                  onReloadBlocklists={() => void handleReloadBlocklists()}
-                  onResetStats={() => void handleResetShieldStats()}
-                  onTestBlock={() => void handleTestShieldBlock()}
-                />
-              )}
-              {viewMode === "lan" && (
-                <LanView
-                  snapshot={snapshot}
-                  searchQuery={searchQuery}
-                  scanning={scanningLan}
-                  onScanLan={handleScanLan}
-                  onSelect={setSelected}
-                />
-              )}
-              {viewMode === "alerts" && (
-                <AlertsView alerts={alerts} onSelectAlert={handleSelectAlert} />
-              )}
-              {viewMode === "settings" && (
-                <SettingsView
-                  engineStatus={engineStatus}
-                  minimizeToTray={minimizeToTray}
-                  trayAvailable={trayAvailable}
-                  onToggleMinimizeToTray={() => void handleToggleMinimizeToTray()}
-                  splashEnabled={splashEnabled}
-                  onToggleSplashEnabled={handleToggleSplashEnabled}
-                  onPreviewSplash={() => setShowSplash(true)}
-                  onNotify={showToast}
-                />
-              )}
+              <div key={viewMode} className="w-full h-full tab-crossfade">
+                {viewMode === "home" && (
+                  <HomeView
+                    snapshot={snapshot}
+                    engineStatus={engineStatus}
+                    shieldStatus={shieldStatus}
+                    history={history}
+                    togglingShield={togglingShield}
+                    onToggleShield={(en) => void handleToggleShieldEnabled(en)}
+                    onNavigate={setViewMode}
+                    onSelectEntity={setSelected}
+                  />
+                )}
+                {viewMode === "topology" && (
+                  <NetworkMapCanvas
+                    snapshot={snapshot}
+                    filter={filter}
+                    searchQuery={searchQuery}
+                    selected={selected}
+                    onSelect={setSelected}
+                    resetSignal={resetSignal}
+                  />
+                )}
+                {viewMode === "world" && (
+                  <WorldGeoMap
+                    snapshot={snapshot}
+                    engineStatus={engineStatus}
+                    filter={filter}
+                    searchQuery={searchQuery}
+                    selected={selected}
+                    onSelect={setSelected}
+                  />
+                )}
+                {viewMode === "apps" && (
+                  <AppsView
+                    snapshot={snapshot}
+                    searchQuery={searchQuery}
+                    onSelect={setSelected}
+                    onToggleAppPolicy={handleToggleAppPolicy}
+                    firewallHistory={firewallHistory}
+                    osRules={osRules}
+                    loadingOsRules={loadingOsRules}
+                    onRefreshOsRules={() => void refreshOsRules()}
+                    onRemoveOsNetpulseRule={(name) => void handleRemoveOsNetpulseRule(name)}
+                    onQuickUnblockHistoryEntry={(entry) =>
+                      void handleQuickUnblockHistoryEntry(entry)
+                    }
+                    onClearFirewallHistory={() => void handleClearFirewallHistory()}
+                  />
+                )}
+                {viewMode === "shield" && (
+                  <ShieldView
+                    status={shieldStatus}
+                    toggling={togglingShield}
+                    restoringDns={restoringDns}
+                    reloadingLists={reloadingLists}
+                    onToggleEnabled={(en) => void handleToggleShieldEnabled(en)}
+                    onRestoreSystemDns={() => void handleRestoreSystemDns()}
+                    onUpdateCategories={(cats) => void handleUpdateShieldCategories(cats)}
+                    onAddCustomDomain={handleAddShieldCustomDomain}
+                    onRemoveCustomDomain={handleRemoveShieldCustomDomain}
+                    onReloadBlocklists={() => void handleReloadBlocklists()}
+                    onResetStats={() => void handleResetShieldStats()}
+                    onTestBlock={() => void handleTestShieldBlock()}
+                  />
+                )}
+                {viewMode === "lan" && (
+                  <LanView
+                    snapshot={snapshot}
+                    searchQuery={searchQuery}
+                    scanning={scanningLan}
+                    onScanLan={handleScanLan}
+                    onSelect={setSelected}
+                  />
+                )}
+                {viewMode === "alerts" && (
+                  <AlertsView alerts={alerts} onSelectAlert={handleSelectAlert} />
+                )}
+                {viewMode === "settings" && (
+                  <SettingsView
+                    engineStatus={engineStatus}
+                    minimizeToTray={minimizeToTray}
+                    trayAvailable={trayAvailable}
+                    onToggleMinimizeToTray={() => void handleToggleMinimizeToTray()}
+                    splashEnabled={splashEnabled}
+                    onToggleSplashEnabled={handleToggleSplashEnabled}
+                    onPreviewSplash={() => setShowSplash(true)}
+                    onNotify={showToast}
+                  />
+                )}
+              </div>
             </div>
 
             {(viewMode === "topology" || viewMode === "world") && (

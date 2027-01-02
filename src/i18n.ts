@@ -12,6 +12,7 @@ const DICTIONARY = {
     splashSkip: "Clic para continuar",
 
     // Sidebar Navigation
+    navHome: "Inicio",
     navTopology: "Network Map",
     navWorld: "World GeoIP",
     navApps: "Apps & Firewall",
@@ -19,6 +20,29 @@ const DICTIONARY = {
     navLan: "Dispositivos LAN",
     navAlerts: "Alertas",
     navSettings: "Configuración",
+
+    // Home Bento Grid
+    homeTitle: "Inicio",
+    homeSubtitle: "Resumen en tiempo real de tu red, consumo y protección DNS 100% offline.",
+    homeSpeedTitle: "Velocidad de Internet",
+    homeDownload: "Descarga",
+    homeUpload: "Subida",
+    homeShieldTitle: "Escudo Web (Shield)",
+    homeShieldActive: "ACTIVO",
+    homeShieldInactive: "INACTIVO",
+    homeOfflineDomains: "dominios offline",
+    homeOpen: "Abrir",
+    homeBlockedToday: "Bloqueos Hoy",
+    homeDailyReset: "Reinicio diario · 00:00",
+    homeActiveConnections: "Conexiones Activas",
+    homeActiveApps: "aplicaciones activas",
+    homeTopConsumer: "Mayor Consumo",
+    homeOfTotalTraffic: "del tráfico actual",
+    homeNoTrafficYet: "Sin consumo activo todavía.",
+    homeNetworkAndServer: "Red Local & Destino Principal",
+    homeInterface: "Interfaz y Gateway",
+    homeLocalDns: "DNS Local / Upstream",
+    homePrimaryServer: "Servidor Principal (Offline GeoIP)",
 
     // Sidebar Footer
     minimizeToTray: "Minimizar en tray",
@@ -106,6 +130,7 @@ const DICTIONARY = {
     splashSkip: "Click to continue",
 
     // Sidebar Navigation
+    navHome: "Home",
     navTopology: "Network Map",
     navWorld: "World GeoIP",
     navApps: "Apps & Firewall",
@@ -113,6 +138,29 @@ const DICTIONARY = {
     navLan: "LAN Things",
     navAlerts: "Alerts",
     navSettings: "Settings",
+
+    // Home Bento Grid
+    homeTitle: "Home",
+    homeSubtitle: "Real-time overview of your network throughput, apps, and 100% offline DNS Shield.",
+    homeSpeedTitle: "Internet Speed",
+    homeDownload: "Download",
+    homeUpload: "Upload",
+    homeShieldTitle: "Web Shield",
+    homeShieldActive: "ACTIVE",
+    homeShieldInactive: "INACTIVE",
+    homeOfflineDomains: "offline domains",
+    homeOpen: "Open",
+    homeBlockedToday: "Blocked Today",
+    homeDailyReset: "Resets daily · 00:00",
+    homeActiveConnections: "Active Connections",
+    homeActiveApps: "active apps",
+    homeTopConsumer: "Top Consumer",
+    homeOfTotalTraffic: "of current traffic",
+    homeNoTrafficYet: "No active traffic yet.",
+    homeNetworkAndServer: "Local Network & Top Destination",
+    homeInterface: "Interface & Gateway",
+    homeLocalDns: "Local / Upstream DNS",
+    homePrimaryServer: "Primary Server (Offline GeoIP)",
 
     // Sidebar Footer
     minimizeToTray: "Minimize to tray",

@@ -332,6 +332,8 @@ pub struct ShieldStatus {
     pub blocklists_dir: String,
     pub total_queries_seen: u64,
     pub total_blocked: u64,
+    pub blocked_today: u64,
+    pub daily_blocked_date: String,
     pub category_counts: ShieldCategoryCounts,
     pub top_blocked_domains: Vec<ShieldDomainCount>,
     pub recent_events: Vec<ShieldBlockEvent>,

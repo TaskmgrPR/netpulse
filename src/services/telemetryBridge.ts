@@ -63,6 +63,8 @@ export class TelemetryBridge {
     blocklistsDir: "%APPDATA%\\LumenVein\\blocklists",
     totalQueriesSeen: 0,
     totalBlocked: 0,
+    blockedToday: 0,
+    dailyBlockedDate: new Date().toISOString().slice(0, 10),
     categoryCounts: {
       malwarePhishing: 0,
       scamsSuspicious: 0,
@@ -383,6 +385,8 @@ export class TelemetryBridge {
       ...this.demoShield,
       totalQueriesSeen: 0,
       totalBlocked: 0,
+      blockedToday: 0,
+      dailyBlockedDate: new Date().toISOString().slice(0, 10),
       categoryCounts: {
         malwarePhishing: 0,
         scamsSuspicious: 0,
@@ -431,6 +435,7 @@ export class TelemetryBridge {
       ...this.demoShield,
       totalQueriesSeen: this.demoShield.totalQueriesSeen + 1,
       totalBlocked: this.demoShield.totalBlocked + 1,
+      blockedToday: this.demoShield.blockedToday + 1,
       categoryCounts: {
         ...this.demoShield.categoryCounts,
         scamsSuspicious: this.demoShield.categoryCounts.scamsSuspicious + 1,

@@ -45,6 +45,17 @@ const DOH_CANARY_DOMAIN: &str = "use-application-dns.net";
 
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn current_local_date_ymd() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn sync_daily_counter(st: &mut PersistedShieldState, today: &str) {
+    if st.daily_blocked_date != today {
+        st.daily_blocked_date = today.to_string();
+        st.blocked_today = 0;
+    }
+}
+
 const PUBLIC_SUFFIXES: &[&str] = &[
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
     "com.au", "net.au", "org.au", "edu.au", "gov.au",
@@ -451,6 +462,13 @@ impl ShieldManager {
             message
         };
 
+        let today = current_local_date_ymd();
+        let blocked_today = if st.daily_blocked_date == today {
+            st.blocked_today
+        } else {
+            0
+        };
+
         ShieldStatus {
             enabled: active,
             active_listening: active,
@@ -470,6 +488,8 @@ impl ShieldManager {
             blocklists_dir,
             total_queries_seen: self.total_queries_seen.load(Ordering::Relaxed),
             total_blocked: st.total_blocked,
+            blocked_today,
+            daily_blocked_date: today,
             category_counts: st.category_counts.clone(),
             top_blocked_domains: top_domains,
             recent_events: st.recent_events.clone(),
@@ -1082,9 +1102,12 @@ impl ShieldManager {
     }
 
     pub async fn reset_stats(&self) -> Result<(), String> {
+        let today = current_local_date_ymd();
         let snapshot = {
             let mut st = self.state.write().await;
             st.total_blocked = 0;
+            st.blocked_today = 0;
+            st.daily_blocked_date = today;
             st.category_counts = ShieldCategoryCounts::default();
             st.domain_hits.clear();
             st.recent_events.clear();
@@ -1264,8 +1287,11 @@ impl ShieldManager {
             query_type: query_type.to_string(),
         };
 
+        let today = current_local_date_ymd();
         let mut st = self.state.write().await;
+        sync_daily_counter(&mut st, &today);
         st.total_blocked = st.total_blocked.saturating_add(1);
+        st.blocked_today = st.blocked_today.saturating_add(1);
         match category {
             "malware_phishing" => {
                 st.category_counts.malware_phishing =
@@ -2490,5 +2516,19 @@ mod tests {
             }
         }
         assert_eq!(blocked, 1000);
+    }
+
+    #[test]
+    fn daily_blocked_counter_rolls_over_cleanly() {
+        let mut st = PersistedShieldState::default();
+        sync_daily_counter(&mut st, "2027-01-01");
+        st.blocked_today = 1482;
+        sync_daily_counter(&mut st, "2027-01-01");
+        assert_eq!(st.blocked_today, 1482);
+
+        // Next local day resets daily counter to 0 cleanly
+        sync_daily_counter(&mut st, "2027-01-02");
+        assert_eq!(st.blocked_today, 0);
+        assert_eq!(st.daily_blocked_date, "2027-01-02");
     }
 }

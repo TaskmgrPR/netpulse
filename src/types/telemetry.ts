@@ -250,6 +250,8 @@ export interface ShieldStatus {
   blocklistsDir: string;
   totalQueriesSeen: number;
   totalBlocked: number;
+  blockedToday: number;
+  dailyBlockedDate: string;
   categoryCounts: ShieldCategoryCounts;
   topBlockedDomains: ShieldDomainCount[];
   recentEvents: ShieldBlockEvent[];
@@ -263,6 +265,7 @@ export interface AppSettings {
 }
 
 export type ViewMode =
+  | "home"
   | "topology"
   | "world"
   | "apps"
