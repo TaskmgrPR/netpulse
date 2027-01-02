@@ -675,7 +675,7 @@ fn trusted_netsh_path() -> Option<PathBuf> {
     }
 }
 
-/// Validates a local Windows drive-letter executable path (rejects UNC, device paths, critical OS binaries, and self).
+/// Validates & canonicalizes a local Windows drive-letter executable path (rejects UNC, 8.3/trailing-dot tricks, critical OS binaries, and self).
 fn validate_local_exe_path(exe_path: &str) -> Result<String, String> {
     let trimmed = exe_path.trim();
     if trimmed.len() < 4 {
@@ -692,7 +692,24 @@ fn validate_local_exe_path(exe_path: &str) -> Result<String, String> {
         return Err("Ruta de ejecutable contiene caracteres o variables no permitidas.".to_string());
     }
 
-    let lower = trimmed.to_lowercase();
+    let path_obj = Path::new(trimmed);
+    if !path_obj.is_file() {
+        return Err(format!("No se encontró el ejecutable local en disco: {}", trimmed));
+    }
+
+    // Canonicalize to defeat 8.3 short-name (SVCHOS~1.EXE), trailing-dot, and symlink bypasses
+    let canonical = std::fs::canonicalize(path_obj)
+        .map_err(|_| format!("No se pudo resolver la ruta canónica del ejecutable: {}", trimmed))?;
+    let canon_str = canonical.to_string_lossy();
+    if canon_str.starts_with("\\\\?\\UNC\\") {
+        return Err("No se permiten rutas UNC resueltas por enlaces simbólicos.".to_string());
+    }
+    let normalized = canon_str
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(&canon_str)
+        .to_string();
+
+    let lower = normalized.to_lowercase();
     let file_name = lower.rsplit('\\').next().unwrap_or("");
     const PROTECTED_BINARIES: &[&str] = &[
         "ntoskrnl.exe",
@@ -703,6 +720,12 @@ fn validate_local_exe_path(exe_path: &str) -> Result<String, String> {
         "smss.exe",
         "svchost.exe",
         "system",
+        "msmpeng.exe",
+        "dwm.exe",
+        "explorer.exe",
+        "netsh.exe",
+        "powershell.exe",
+        "cmd.exe",
     ];
     if PROTECTED_BINARIES.contains(&file_name) {
         return Err(format!(
@@ -711,18 +734,18 @@ fn validate_local_exe_path(exe_path: &str) -> Result<String, String> {
         ));
     }
 
-    if let Ok(self_exe) = std::env::current_exe() {
-        if self_exe.to_string_lossy().to_lowercase() == lower {
+    if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
+        let self_norm = self_exe
+            .to_string_lossy()
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&self_exe.to_string_lossy())
+            .to_lowercase();
+        if self_norm == lower {
             return Err("No puedes bloquear el propio ejecutable de NetPulse.".to_string());
         }
     }
 
-    let path_obj = Path::new(trimmed);
-    if !path_obj.is_file() {
-        return Err(format!("No se encontró el ejecutable local en disco: {}", trimmed));
-    }
-
-    Ok(trimmed.to_string())
+    Ok(normalized)
 }
 
 /// Deterministic 64-bit FNV-1a hex digest to avoid rule-name collisions in Windows Firewall.
@@ -980,4 +1003,241 @@ fn run_netsh(netsh: &Path, args: &[&str]) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+fn trusted_powershell_path() -> Option<PathBuf> {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let candidate = PathBuf::from(sys_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Reads active BLOCK rules from Windows Defender Firewall using locale-independent COM (`HNetCfg.FwPolicy2`).
+/// Uses a static read-only script with zero dynamic arguments (immune to injection) and works without Admin.
+pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesResponse, String> {
+    let elevated = is_elevated();
+
+    tokio::task::spawn_blocking(move || {
+        use serde::Deserialize;
+        use crate::models::{OsBlockedRule, OsFirewallRulesResponse};
+
+        const READ_RULES_SCRIPT: &str = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$fw = New-Object -ComObject HNetCfg.FwPolicy2
+$list = New-Object System.Collections.ArrayList
+foreach ($r in $fw.Rules) {
+  if ($r.Enabled -and $r.Action -eq 0) {
+    $null = $list.Add([pscustomobject]@{
+      name = [string]$r.Name
+      dir = [int]$r.Direction
+      app = [string]$r.ApplicationName
+      remote = [string]$r.RemoteAddresses
+      proto = [int]$r.Protocol
+      enabled = [bool]$r.Enabled
+    })
+  }
+}
+ConvertTo-Json -InputObject @($list) -Compress -Depth 2"#;
+
+        #[derive(Deserialize)]
+        struct RawWinRule {
+            name: String,
+            dir: i32,
+            app: String,
+            remote: String,
+            proto: i32,
+            enabled: bool,
+        }
+
+        let Some(ps) = trusted_powershell_path() else {
+            return OsFirewallRulesResponse {
+                supported: false,
+                platform: "windows".to_string(),
+                rules: vec![],
+                message: Some("No se encontró Windows PowerShell en System32.".to_string()),
+            };
+        };
+
+        let output = match Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                READ_RULES_SCRIPT,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                return OsFirewallRulesResponse {
+                    supported: true,
+                    platform: "windows".to_string(),
+                    rules: vec![],
+                    message: Some(format!("No se pudieron consultar las reglas de Windows Firewall: {}", e)),
+                };
+            }
+        };
+
+        if !output.status.success() {
+            return OsFirewallRulesResponse {
+                supported: true,
+                platform: "windows".to_string(),
+                rules: vec![],
+                message: Some("Windows Firewall no devolvió reglas (verifica el servicio MpsSvc).".to_string()),
+            };
+        }
+
+        let stdout_trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if stdout_trimmed.is_empty() {
+            return OsFirewallRulesResponse {
+                supported: true,
+                platform: "windows".to_string(),
+                rules: vec![],
+                message: Some("No hay reglas de bloqueo activas en Windows Firewall.".to_string()),
+            };
+        }
+
+        let raw_rules: Vec<RawWinRule> = match serde_json::from_str(&stdout_trimmed) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return OsFirewallRulesResponse {
+                    supported: true,
+                    platform: "windows".to_string(),
+                    rules: vec![],
+                    message: Some(format!(
+                        "Error al interpretar la respuesta de Windows Firewall ({}).",
+                        e
+                    )),
+                };
+            }
+        };
+        let mut rules: Vec<OsBlockedRule> = raw_rules
+            .into_iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let is_netpulse = r.name.starts_with("NetPulse_");
+                let direction = match r.dir {
+                    1 => "inbound",
+                    2 => "outbound",
+                    _ => "both",
+                };
+                let protocol = match r.proto {
+                    6 => "TCP",
+                    17 => "UDP",
+                    1 => "ICMPv4",
+                    58 => "ICMPv6",
+                    256 => "ANY",
+                    _ => "OTHER",
+                };
+                let app_opt = if r.app.trim().is_empty() {
+                    None
+                } else {
+                    Some(r.app.trim().to_string())
+                };
+                let remote_opt = if r.remote.trim().is_empty() || r.remote.trim() == "*" {
+                    None
+                } else {
+                    Some(r.remote.trim().to_string())
+                };
+                OsBlockedRule {
+                    id: format!("win-rule-{}-{}", idx, fnv1a_hex(&r.name)),
+                    name: r.name,
+                    direction: direction.to_string(),
+                    program: app_opt,
+                    remote_addresses: remote_opt,
+                    protocol: protocol.to_string(),
+                    enabled: r.enabled,
+                    source: if is_netpulse { "netpulse" } else { "system" }.to_string(),
+                    can_remove: is_netpulse && elevated,
+                }
+            })
+            .collect();
+
+        // Sort NetPulse rules first, then alphabetically
+        rules.sort_by(|a, b| {
+            let a_np = a.source == "netpulse";
+            let b_np = b.source == "netpulse";
+            b_np.cmp(&a_np).then(a.name.cmp(&b.name))
+        });
+
+        let total = rules.len();
+        OsFirewallRulesResponse {
+            supported: true,
+            platform: "windows".to_string(),
+            rules,
+            message: Some(format!(
+                "{} reglas de bloqueo activas leídas desde Windows Defender Firewall.",
+                total
+            )),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Safely removes ONLY rules created by NetPulse (`NetPulse_*`) with strict character validation.
+pub async fn remove_netpulse_rule(rule_name: &str) -> Result<PolicyResult, String> {
+    if !is_elevated() {
+        return Ok(PolicyResult {
+            success: false,
+            message: "Ejecuta NetPulse como Administrador para eliminar reglas de Windows Firewall."
+                .to_string(),
+        });
+    }
+
+    let trimmed = rule_name.trim().to_string();
+    let valid_chars = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !trimmed.starts_with("NetPulse_") || !valid_chars || trimmed.len() > 128 {
+        return Ok(PolicyResult {
+            success: false,
+            message: "Por seguridad, solo se pueden eliminar reglas creadas por NetPulse (prefijo NetPulse_)."
+                .to_string(),
+        });
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let Some(netsh) = trusted_netsh_path() else {
+            return PolicyResult {
+                success: false,
+                message: "No se encontró %SystemRoot%\\System32\\netsh.exe.".to_string(),
+            };
+        };
+
+        let ok_main = delete_rule_if_present(&netsh, &trimmed);
+        // Clean up sibling OUT/IN pair created by NetPulse so no half-blocked rule stays orphaned
+        let sibling = if let Some(prefix) = trimmed.strip_suffix("_OUT") {
+            Some(format!("{}_IN", prefix))
+        } else if let Some(prefix) = trimmed.strip_suffix("_IN") {
+            Some(format!("{}_OUT", prefix))
+        } else {
+            None
+        };
+        let ok_sibling = sibling
+            .as_deref()
+            .map(|sib| delete_rule_if_present(&netsh, sib))
+            .unwrap_or(true);
+
+        let ok = ok_main && ok_sibling;
+        PolicyResult {
+            success: ok,
+            message: if ok {
+                format!("Regla eliminada de Windows Firewall: {}", trimmed)
+            } else {
+                format!("No se pudo eliminar la regla {} en Windows Firewall.", trimmed)
+            },
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }

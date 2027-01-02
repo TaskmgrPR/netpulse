@@ -1,19 +1,26 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  History,
   Info,
+  Lock,
   RefreshCw,
   Router,
+  Server,
   ShieldAlert,
   ShieldBan,
   ShieldCheck,
   Smartphone,
-  Server,
-  Cpu,
+  Trash2,
+  XCircle,
 } from "lucide-react";
 import {
+  FirewallHistoryEntry,
   FirewallPolicy,
   NetworkAlert,
+  OsFirewallRulesResponse,
   SelectedEntity,
   TelemetrySnapshot,
 } from "../types/telemetry";
@@ -24,100 +31,369 @@ interface AppsViewProps {
   searchQuery: string;
   onSelect: (entity: SelectedEntity) => void;
   onToggleAppPolicy: (appId: string, exePath: string, next: FirewallPolicy) => void;
+  firewallHistory: FirewallHistoryEntry[];
+  osRules: OsFirewallRulesResponse | null;
+  loadingOsRules: boolean;
+  onRefreshOsRules: () => void;
+  onRemoveOsNetpulseRule: (ruleName: string) => void;
+  onClearFirewallHistory: () => void;
 }
+
+type FirewallSubTab = "active" | "os_rules" | "history";
 
 export const AppsView: React.FC<AppsViewProps> = ({
   snapshot,
   searchQuery,
   onSelect,
   onToggleAppPolicy,
+  firewallHistory,
+  osRules,
+  loadingOsRules,
+  onRefreshOsRules,
+  onRemoveOsNetpulseRule,
+  onClearFirewallHistory,
 }) => {
+  const [subTab, setSubTab] = useState<FirewallSubTab>("active");
+  const [ruleSourceFilter, setRuleSourceFilter] = useState<"all" | "netpulse" | "system">("all");
+
   if (!snapshot) return null;
   const q = searchQuery.trim().toLowerCase();
+
   const apps = snapshot.apps
     .filter(
       (a) =>
         !q ||
         a.name.toLowerCase().includes(q) ||
-        a.processName.toLowerCase().includes(q)
+        a.processName.toLowerCase().includes(q) ||
+        a.exePath.toLowerCase().includes(q)
     )
     .sort((a, b) => b.rxBps + b.txBps - (a.rxBps + a.txBps));
+
+  const filteredOsRules = (osRules?.rules ?? []).filter((r) => {
+    if (ruleSourceFilter !== "all" && r.source !== ruleSourceFilter) return false;
+    if (!q) return true;
+    return (
+      r.name.toLowerCase().includes(q) ||
+      (r.program ?? "").toLowerCase().includes(q) ||
+      (r.remoteAddresses ?? "").toLowerCase().includes(q)
+    );
+  });
+
+  const filteredHistory = firewallHistory.filter((h) => {
+    if (!q) return true;
+    return (
+      h.displayName.toLowerCase().includes(q) ||
+      h.target.toLowerCase().includes(q) ||
+      h.message.toLowerCase().includes(q)
+    );
+  });
+
+  const handleTabSwitch = (next: FirewallSubTab) => {
+    setSubTab(next);
+    if (next === "os_rules" && !osRules) {
+      onRefreshOsRules();
+    }
+  };
 
   return (
     <div className="h-full overflow-y-auto p-6">
       <div className="max-w-5xl mx-auto space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-white">Apps & Control de Firewall</h2>
             <p className="text-xs text-slate-400">
-              Inspecciona el tráfico por ejecutable y bloquea o permite acceso con un clic.
+              Controla apps activas, inspecciona las reglas bloqueadas del equipo y consulta el historial.
             </p>
           </div>
-          <span className="font-mono-num text-xs text-slate-400">
-            {apps.length} aplicaciones
-          </span>
+
+          <div className="flex items-center gap-1 bg-slate-900/80 p-1 rounded-xl border border-slate-800/80 self-start">
+            <button
+              onClick={() => handleTabSwitch("active")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
+                subTab === "active"
+                  ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/30"
+                  : "text-slate-400 hover:text-slate-200 border border-transparent"
+              }`}
+            >
+              Apps Activas ({apps.length})
+            </button>
+            <button
+              onClick={() => handleTabSwitch("os_rules")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors flex items-center gap-1.5 ${
+                subTab === "os_rules"
+                  ? "bg-rose-500/20 text-rose-200 border border-rose-400/30"
+                  : "text-slate-400 hover:text-slate-200 border border-transparent"
+              }`}
+            >
+              <Lock className="w-3 h-3" />
+              Bloqueadas del Equipo ({osRules?.rules.length ?? "…"})
+            </button>
+            <button
+              onClick={() => handleTabSwitch("history")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors flex items-center gap-1.5 ${
+                subTab === "history"
+                  ? "bg-indigo-500/20 text-indigo-200 border border-indigo-400/30"
+                  : "text-slate-400 hover:text-slate-200 border border-transparent"
+              }`}
+            >
+              <History className="w-3 h-3" />
+              Historial ({firewallHistory.length})
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {apps.map((app) => {
-            const blocked = app.policy === "block";
-            return (
-              <div
-                key={app.id}
-                onClick={() => onSelect({ kind: "app", id: app.id })}
-                className="p-4 rounded-2xl glass-card flex items-center justify-between gap-4 cursor-pointer transition-all"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        blocked ? "bg-rose-500" : "bg-cyan-400"
-                      }`}
-                    />
-                    <span className="text-sm font-semibold text-white truncate">
-                      {app.name}
-                    </span>
-                    <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                      {app.connectionCount} conn
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-mono-num text-slate-400 truncate mt-1">
-                    {app.processName} · Total ↓ {formatBytes(app.totalRxBytes)} / ↑{" "}
-                    {formatBytes(app.totalTxBytes)}
-                  </div>
-                  <div className="flex items-center gap-3 mt-2 text-xs font-mono-num">
-                    <span className="text-cyan-300">↓ {formatBps(app.rxBps)}</span>
-                    <span className="text-emerald-300">↑ {formatBps(app.txBps)}</span>
-                  </div>
-                </div>
-
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleAppPolicy(app.id, app.exePath, blocked ? "allow" : "block");
-                  }}
-                  className={`shrink-0 px-3 py-2 rounded-xl text-xs font-medium border flex items-center gap-1.5 cursor-pointer transition-colors ${
-                    blocked
-                      ? "bg-rose-500/20 border-rose-400/40 text-rose-200 hover:bg-rose-500/30"
-                      : "bg-slate-900/80 border-slate-700/80 text-slate-200 hover:border-rose-400/40 hover:text-rose-200"
-                  }`}
+        {/* Sub-tab 1: Active Apps */}
+        {subTab === "active" && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {apps.map((app) => {
+              const blocked = app.policy === "block";
+              return (
+                <div
+                  key={app.id}
+                  onClick={() => onSelect({ kind: "app", id: app.id })}
+                  className="p-4 rounded-2xl glass-card flex items-center justify-between gap-4 cursor-pointer transition-all"
                 >
-                  {blocked ? (
-                    <>
-                      <ShieldBan className="w-3.5 h-3.5" />
-                      Bloqueada
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                      Permitida
-                    </>
-                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          blocked ? "bg-rose-500" : "bg-cyan-400"
+                        }`}
+                      />
+                      <span className="text-sm font-semibold text-white truncate">
+                        {app.name}
+                      </span>
+                      <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                        {app.connectionCount} conn
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono-num text-slate-400 truncate mt-1">
+                      {app.processName} · Total ↓ {formatBytes(app.totalRxBytes)} / ↑{" "}
+                      {formatBytes(app.totalTxBytes)}
+                    </div>
+                    <div className="flex items-center gap-3 mt-2 text-xs font-mono-num">
+                      <span className="text-cyan-300">↓ {formatBps(app.rxBps)}</span>
+                      <span className="text-emerald-300">↑ {formatBps(app.txBps)}</span>
+                    </div>
+                  </div>
+
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleAppPolicy(app.id, app.exePath, blocked ? "allow" : "block");
+                    }}
+                    className={`shrink-0 px-3 py-2 rounded-xl text-xs font-medium border flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      blocked
+                        ? "bg-rose-500/20 border-rose-400/40 text-rose-200 hover:bg-rose-500/30"
+                        : "bg-slate-900/80 border-slate-700/80 text-slate-200 hover:border-rose-400/40 hover:text-rose-200"
+                    }`}
+                  >
+                    {blocked ? (
+                      <>
+                        <ShieldBan className="w-3.5 h-3.5" />
+                        Bloqueada
+                      </>
+                    ) : (
+                      <>
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                        Permitida
+                      </>
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Sub-tab 2: Live OS Blocked Rules */}
+        {subTab === "os_rules" && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-2xl bg-slate-900/75 border border-slate-800/80">
+              <div className="flex items-center gap-1.5 text-xs">
+                {(["all", "netpulse", "system"] as const).map((src) => (
+                  <button
+                    key={src}
+                    onClick={() => setRuleSourceFilter(src)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
+                      ruleSourceFilter === src
+                        ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/30"
+                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                    }`}
+                  >
+                    {src === "all"
+                      ? "Todas"
+                      : src === "netpulse"
+                        ? "Creadas por NetPulse"
+                        : "Del Sistema"}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-3">
+                {osRules?.message && (
+                  <span className="text-[11px] text-slate-400 hidden md:inline">
+                    {osRules.message}
+                  </span>
+                )}
+                <button
+                  onClick={onRefreshOsRules}
+                  disabled={loadingOsRules}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-400/35 text-cyan-200 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingOsRules ? "animate-spin" : ""}`} />
+                  {loadingOsRules ? "Leyendo..." : "Actualizar reglas"}
                 </button>
               </div>
-            );
-          })}
-        </div>
+            </div>
+
+            {filteredOsRules.length === 0 ? (
+              <div className="p-8 rounded-2xl glass-card text-center text-xs text-slate-400">
+                {loadingOsRules
+                  ? "Leyendo reglas de bloqueo activas del firewall del sistema..."
+                  : osRules?.message || "No se encontraron reglas de bloqueo activas con este filtro."}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {filteredOsRules.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className="p-3.5 rounded-2xl glass-card flex items-center justify-between gap-4"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`text-[10px] font-mono-num px-1.5 py-0.5 rounded border ${
+                            rule.source === "netpulse"
+                              ? "bg-cyan-500/20 text-cyan-200 border-cyan-400/35"
+                              : "bg-slate-800 text-slate-300 border-slate-700"
+                          }`}
+                        >
+                          {rule.source === "netpulse" ? "NetPulse" : "Sistema"}
+                        </span>
+                        <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/25">
+                          {rule.direction === "outbound"
+                            ? "SALIDA"
+                            : rule.direction === "inbound"
+                              ? "ENTRADA"
+                              : "AMBAS"}
+                        </span>
+                        <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-400">
+                          {rule.protocol}
+                        </span>
+                        <span className="text-xs font-semibold text-white truncate">
+                          {rule.name}
+                        </span>
+                      </div>
+                      {rule.program && (
+                        <div className="text-[11px] font-mono-num text-slate-400 truncate">
+                          Programa: {rule.program}
+                        </div>
+                      )}
+                      {rule.remoteAddresses && (
+                        <div className="text-[11px] font-mono-num text-slate-400 truncate">
+                          IP Remota: {rule.remoteAddresses}
+                        </div>
+                      )}
+                    </div>
+
+                    {rule.canRemove ? (
+                      <button
+                        onClick={() => onRemoveOsNetpulseRule(rule.name)}
+                        className="shrink-0 px-3 py-1.5 rounded-xl text-xs font-medium bg-rose-500/18 hover:bg-rose-500/30 border border-rose-400/35 text-rose-200 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Quitar
+                      </button>
+                    ) : (
+                      <span
+                        className="shrink-0 text-[10px] text-slate-500 px-2 py-1 rounded-lg bg-slate-900/80 border border-slate-800"
+                        title="Solo las reglas creadas por NetPulse se eliminan desde aquí para proteger las reglas de tu sistema"
+                      >
+                        Solo lectura
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Sub-tab 3: Persisted Firewall History */}
+        {subTab === "history" && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between p-3 rounded-2xl bg-slate-900/75 border border-slate-800/80">
+              <span className="text-xs text-slate-300">
+                Registro local persistente de apps e IPs bloqueadas/desbloqueadas desde NetPulse.
+              </span>
+              <button
+                onClick={onClearFirewallHistory}
+                disabled={firewallHistory.length === 0}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-800 hover:bg-rose-500/20 border border-slate-700 hover:border-rose-400/35 text-slate-300 hover:text-rose-200 cursor-pointer disabled:opacity-40"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Limpiar historial
+              </button>
+            </div>
+
+            {filteredHistory.length === 0 ? (
+              <div className="p-8 rounded-2xl glass-card text-center text-xs text-slate-400">
+                Todavía no hay bloqueos registrados en el historial. Cada vez que bloquees o
+                desbloquees una app o IP quedará guardado aquí.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {filteredHistory.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-3.5 rounded-2xl glass-card flex items-start justify-between gap-4"
+                  >
+                    <div className="flex items-start gap-3 min-w-0">
+                      {item.success ? (
+                        <CheckCircle2
+                          className={`w-4 h-4 shrink-0 mt-0.5 ${
+                            item.action === "block" ? "text-rose-400" : "text-emerald-400"
+                          }`}
+                        />
+                      ) : (
+                        <XCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`text-[10px] font-mono-num px-1.5 py-0.5 rounded border ${
+                              item.action === "block"
+                                ? "bg-rose-500/20 text-rose-200 border-rose-400/30"
+                                : "bg-emerald-500/18 text-emerald-200 border-emerald-400/30"
+                            }`}
+                          >
+                            {item.action === "block" ? "BLOQUEADO" : "PERMITIDO"}
+                          </span>
+                          <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase">
+                            {item.targetType}
+                          </span>
+                          <span className="text-xs font-semibold text-white truncate">
+                            {item.displayName}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono-num text-slate-400 truncate mt-0.5">
+                          {item.target}
+                        </div>
+                        <div className="text-[11px] text-slate-300 mt-1">{item.message}</div>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0 font-mono-num text-[11px] text-slate-400">
+                      <div>{formatClockTime(item.timestampMs)}</div>
+                      <div className="text-[10px] text-slate-500">
+                        {new Date(item.timestampMs).toLocaleDateString()}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

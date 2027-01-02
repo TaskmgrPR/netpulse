@@ -210,3 +210,132 @@ pub struct LanScanResult {
     pub discovered_count: u32,
     pub duration_ms: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallHistoryEntry {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub target_type: String, // "app" | "ip"
+    pub target: String,
+    pub display_name: String,
+    pub action: String, // "block" | "allow"
+    pub platform: String,
+    pub success: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OsBlockedRule {
+    pub id: String,
+    pub name: String,
+    pub direction: String, // "outbound" | "inbound" | "both"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_addresses: Option<String>,
+    pub protocol: String,
+    pub enabled: bool,
+    pub source: String, // "netpulse" | "system"
+    pub can_remove: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OsFirewallRulesResponse {
+    pub supported: bool,
+    pub platform: String,
+    pub rules: Vec<OsBlockedRule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldCategories {
+    pub malware_phishing: bool,
+    pub scams_suspicious: bool,
+    pub trackers: bool,
+    pub adult: bool,
+}
+
+impl Default for ShieldCategories {
+    fn default() -> Self {
+        Self {
+            malware_phishing: true,
+            scams_suspicious: true,
+            trackers: true,
+            adult: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldCategoryCounts {
+    pub malware_phishing: u64,
+    pub scams_suspicious: u64,
+    pub trackers: u64,
+    pub adult: u64,
+    pub custom: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldDomainCount {
+    pub domain: String,
+    pub category: String,
+    pub hits: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldBlockEvent {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub domain: String,
+    pub category: String,
+    pub query_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldStatus {
+    pub enabled: bool,
+    pub active_listening: bool,
+    pub ipv6_protected: bool,
+    pub recovery_pending: bool,
+    pub listen_addr: String,
+    pub upstream_dns: String,
+    pub categories: ShieldCategories,
+    pub custom_domains: Vec<String>,
+    pub bundled_domain_count: u32,
+    pub total_blocked: u64,
+    pub category_counts: ShieldCategoryCounts,
+    pub top_blocked_domains: Vec<ShieldDomainCount>,
+    pub recent_events: Vec<ShieldBlockEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub tray_available: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: true,
+            tray_available: true,
+        }
+    }
+}

@@ -164,7 +164,89 @@ export interface LanScanResult {
   durationMs: number;
 }
 
-export type ViewMode = "topology" | "world" | "apps" | "lan" | "alerts";
+export interface FirewallHistoryEntry {
+  id: string;
+  timestampMs: number;
+  targetType: "app" | "ip";
+  target: string;
+  displayName: string;
+  action: "block" | "allow";
+  platform: string;
+  success: boolean;
+  message: string;
+}
+
+export interface OsBlockedRule {
+  id: string;
+  name: string;
+  direction: "outbound" | "inbound" | "both";
+  program?: string;
+  remoteAddresses?: string;
+  protocol: string;
+  enabled: boolean;
+  source: "netpulse" | "system";
+  canRemove: boolean;
+}
+
+export interface OsFirewallRulesResponse {
+  supported: boolean;
+  platform: string;
+  rules: OsBlockedRule[];
+  message?: string;
+}
+
+export interface ShieldCategories {
+  malwarePhishing: boolean;
+  scamsSuspicious: boolean;
+  trackers: boolean;
+  adult: boolean;
+}
+
+export interface ShieldCategoryCounts {
+  malwarePhishing: number;
+  scamsSuspicious: number;
+  trackers: number;
+  adult: number;
+  custom: number;
+}
+
+export interface ShieldDomainCount {
+  domain: string;
+  category: string;
+  hits: number;
+}
+
+export interface ShieldBlockEvent {
+  id: string;
+  timestampMs: number;
+  domain: string;
+  category: string;
+  queryType: string;
+}
+
+export interface ShieldStatus {
+  enabled: boolean;
+  activeListening: boolean;
+  ipv6Protected: boolean;
+  recoveryPending: boolean;
+  listenAddr: string;
+  upstreamDns: string;
+  categories: ShieldCategories;
+  customDomains: string[];
+  bundledDomainCount: number;
+  totalBlocked: number;
+  categoryCounts: ShieldCategoryCounts;
+  topBlockedDomains: ShieldDomainCount[];
+  recentEvents: ShieldBlockEvent[];
+  message?: string;
+}
+
+export interface AppSettings {
+  minimizeToTray: boolean;
+  trayAvailable: boolean;
+}
+
+export type ViewMode = "topology" | "world" | "apps" | "shield" | "lan" | "alerts";
 export type MapFilter = "all" | "active" | "remote" | "lan" | "blocked";
 
 export type SelectedEntity =

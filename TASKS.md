@@ -36,11 +36,12 @@
 - [x] Motor real de 1 Hz + alertas en tiempo real (`engine.rs` + `lib.rs`) emitiendo `netpulse://snapshot` y `netpulse://alert`
 - [ ] Verificar CI verde en `windows-latest` y `ubuntu-22.04` y publicar Release `v0.2.0`
 
-## Fase 3 — Pulido Conjunto (Gemini + Claude)
-- [ ] Persistencia histórica en SQLite (`24h / 7d / 30d` para el gráfico GlassWire)
+## Fase 3 — Pulido Conjunto & v0.4.0 (Gemini + Claude)
+- [ ] **Historial de aplicaciones y hosts bloqueados en Firewall** (registro persistente con fecha/hora, acción y desbloqueo rápido desde la UI)
+- [ ] **Lectura en vivo de reglas bloqueadas existentes en el sistema** (enumerar reglas de Windows Firewall / `iptables` / `nftables` ya activas en el equipo y sincronizarlas al arrancar NetPulse)
+- [ ] Persistencia histórica de tráfico en SQLite (`24h / 7d / 30d` para el gráfico GlassWire)
+- [ ] Firma automática de instaladores Windows con SignPath Foundation al recibir aprobación
 - [ ] Iconos reales de ejecutables de Windows (`.exe` → PNG base64 cacheado)
-- [ ] Detección de alertas avanzadas (primera salida a internet, cambio de DNS, dispositivo LAN nuevo)
-- [ ] Empaquetado instalador Windows (`.msi` / `.exe` vía `npm run tauri build`)
 
 ---
 

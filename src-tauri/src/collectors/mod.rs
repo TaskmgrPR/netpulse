@@ -2,6 +2,8 @@ pub mod firewall;
 pub mod geoip;
 pub mod lan;
 pub mod oui;
+pub mod shield;
+pub mod storage;
 pub mod types;
 
 #[cfg(target_os = "windows")]

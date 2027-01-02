@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { NetworkMapCanvas } from "./components/NetworkMapCanvas";
 import { AlertsView, AppsView, LanView } from "./components/SecondaryViews";
+import { ShieldView } from "./components/ShieldView";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { TrafficSparkBar } from "./components/TrafficSparkBar";
@@ -9,10 +10,14 @@ import { WorldGeoMap } from "./components/WorldGeoMap";
 import { TelemetryBridge } from "./services/telemetryBridge";
 import {
   EngineStatus,
+  FirewallHistoryEntry,
   FirewallPolicy,
   MapFilter,
   NetworkAlert,
+  OsFirewallRulesResponse,
   SelectedEntity,
+  ShieldCategories,
+  ShieldStatus,
   TelemetrySnapshot,
   TrafficPoint,
   ViewMode,
@@ -25,6 +30,15 @@ export const App: React.FC = () => {
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
   const [history, setHistory] = useState<TrafficPoint[]>([]);
   const [alerts, setAlerts] = useState<NetworkAlert[]>([]);
+
+  // v0.4.0 state: Firewall history, live OS blocked rules, Shield DNS, System Tray
+  const [firewallHistory, setFirewallHistory] = useState<FirewallHistoryEntry[]>([]);
+  const [osRules, setOsRules] = useState<OsFirewallRulesResponse | null>(null);
+  const [loadingOsRules, setLoadingOsRules] = useState<boolean>(false);
+  const [shieldStatus, setShieldStatus] = useState<ShieldStatus | null>(null);
+  const [togglingShield, setTogglingShield] = useState<boolean>(false);
+  const [minimizeToTray, setMinimizeToTray] = useState<boolean>(true);
+  const [trayAvailable, setTrayAvailable] = useState<boolean>(true);
 
   const [viewMode, setViewMode] = useState<ViewMode>("topology");
   const [filter, setFilter] = useState<MapFilter>("all");
@@ -40,29 +54,65 @@ export const App: React.FC = () => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
-    }, 3200);
+    }, 3600);
+  }, []);
+
+  const refreshOsRules = useCallback(async () => {
+    if (!bridgeRef.current) return;
+    setLoadingOsRules(true);
+    try {
+      const res = await bridgeRef.current.getOsBlockedRules();
+      setOsRules(res);
+    } finally {
+      setLoadingOsRules(false);
+    }
   }, []);
 
   useEffect(() => {
     const bridge = new TelemetryBridge();
     bridgeRef.current = bridge;
 
-    void bridge.start({
-      onStatus: (st) => {
-        setEngineStatus(st);
-        if (st.engineMode === "mock") {
-          setHistory(bridge.getSeedHistory());
-          setAlerts(bridge.getInitialAlerts());
-        }
-      },
-      onSnapshot: (snap) => {
-        setSnapshot(snap);
-        setHistory((prev) => [...prev.slice(-89), snap.historyPoint]);
-      },
-      onAlert: (alert) => {
-        setAlerts((prev) => [alert, ...prev].slice(0, 60));
-      },
-    });
+    void bridge
+      .start({
+        onStatus: (st) => {
+          setEngineStatus(st);
+          if (st.engineMode === "mock") {
+            setHistory(bridge.getSeedHistory());
+            setAlerts(bridge.getInitialAlerts());
+          }
+        },
+        onSnapshot: (snap) => {
+          setSnapshot(snap);
+          setHistory((prev) => [...prev.slice(-89), snap.historyPoint]);
+        },
+        onAlert: (alert) => {
+          setAlerts((prev) => [alert, ...prev].slice(0, 60));
+        },
+        onFirewallHistory: (entries) => {
+          setFirewallHistory(entries);
+        },
+        onShieldStatus: (st) => {
+          setShieldStatus(st);
+        },
+        onTrayTogglePause: () => {
+          setPaused((prev) => {
+            const next = !prev;
+            bridge.setPaused(next);
+            return next;
+          });
+        },
+      })
+      .then(async () => {
+        const [fwHist, shStatus, settings] = await Promise.all([
+          bridge.getFirewallHistory(),
+          bridge.getShieldStatus(),
+          bridge.getAppSettings(),
+        ]);
+        setFirewallHistory(fwHist);
+        setShieldStatus(shStatus);
+        setMinimizeToTray(settings.minimizeToTray);
+        setTrayAvailable(settings.trayAvailable);
+      });
 
     return () => {
       bridge.stop();
@@ -83,12 +133,98 @@ export const App: React.FC = () => {
     policy: FirewallPolicy
   ) => {
     const res = await bridgeRef.current?.setAppPolicy(appId, exePath, policy);
-    if (res) showToast(res.message);
+    if (res) {
+      showToast(res.message);
+      const hist = await bridgeRef.current?.getFirewallHistory();
+      if (hist) setFirewallHistory(hist);
+    }
   };
 
   const handleToggleHostBlock = async (ip: string, blocked: boolean) => {
     const res = await bridgeRef.current?.setHostBlock(ip, blocked);
+    if (res) {
+      showToast(res.message);
+      const hist = await bridgeRef.current?.getFirewallHistory();
+      if (hist) setFirewallHistory(hist);
+    }
+  };
+
+  const handleRemoveOsNetpulseRule = async (ruleName: string) => {
+    const res = await bridgeRef.current?.removeOsNetpulseRule(ruleName);
+    if (res) {
+      showToast(res.message);
+      await refreshOsRules();
+      const hist = await bridgeRef.current?.getFirewallHistory();
+      if (hist) setFirewallHistory(hist);
+    }
+  };
+
+  const handleClearFirewallHistory = async () => {
+    const res = await bridgeRef.current?.clearFirewallHistory();
+    if (res) {
+      setFirewallHistory([]);
+      showToast(res.message);
+    }
+  };
+
+  const handleToggleShieldEnabled = async (enabled: boolean) => {
+    setTogglingShield(true);
+    try {
+      const res = await bridgeRef.current?.setShieldEnabled(enabled);
+      if (res) showToast(res.message);
+      const st = await bridgeRef.current?.getShieldStatus();
+      if (st) setShieldStatus(st);
+    } finally {
+      setTogglingShield(false);
+    }
+  };
+
+  const handleUpdateShieldCategories = async (categories: ShieldCategories) => {
+    const st = await bridgeRef.current?.updateShieldCategories(categories);
+    if (st) setShieldStatus(st);
+  };
+
+  const handleAddShieldCustomDomain = async (domain: string) => {
+    const res = await bridgeRef.current?.addShieldCustomDomain(domain);
     if (res) showToast(res.message);
+    const st = await bridgeRef.current?.getShieldStatus();
+    if (st) setShieldStatus(st);
+  };
+
+  const handleRemoveShieldCustomDomain = async (domain: string) => {
+    const res = await bridgeRef.current?.removeShieldCustomDomain(domain);
+    if (res) showToast(res.message);
+    const st = await bridgeRef.current?.getShieldStatus();
+    if (st) setShieldStatus(st);
+  };
+
+  const handleResetShieldStats = async () => {
+    const st = await bridgeRef.current?.resetShieldStats();
+    if (st) {
+      setShieldStatus(st);
+      showToast("Contadores del Escudo Web reiniciados a 0.");
+    }
+  };
+
+  const handleTestShieldBlock = async () => {
+    const res = await bridgeRef.current?.testShieldBlock();
+    if (res) showToast(res.message);
+    const st = await bridgeRef.current?.getShieldStatus();
+    if (st) setShieldStatus(st);
+  };
+
+  const handleToggleMinimizeToTray = async () => {
+    const next = !minimizeToTray;
+    const saved = await bridgeRef.current?.setMinimizeToTray(next);
+    if (saved) {
+      setMinimizeToTray(saved.minimizeToTray);
+      setTrayAvailable(saved.trayAvailable);
+      showToast(
+        saved.minimizeToTray
+          ? "Bandeja activada: al cerrar (X) NetPulse seguirá monitoreando en segundo plano."
+          : "Bandeja desactivada: al cerrar (X) NetPulse se cerrará por completo."
+      );
+    }
   };
 
   const handleScanLan = async () => {
@@ -127,8 +263,13 @@ export const App: React.FC = () => {
         engineStatus={engineStatus}
         alertCount={alerts.length}
         blockedCount={snapshot?.totals.blockedCount ?? 0}
+        shieldBlockedCount={shieldStatus?.totalBlocked ?? 0}
+        shieldEnabled={Boolean(shieldStatus?.enabled)}
         lanCount={snapshot?.lanDevices.length ?? 0}
         appCount={snapshot?.apps.length ?? 0}
+        minimizeToTray={minimizeToTray}
+        trayAvailable={trayAvailable}
+        onToggleMinimizeToTray={handleToggleMinimizeToTray}
       />
 
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
@@ -173,6 +314,24 @@ export const App: React.FC = () => {
                   searchQuery={searchQuery}
                   onSelect={setSelected}
                   onToggleAppPolicy={handleToggleAppPolicy}
+                  firewallHistory={firewallHistory}
+                  osRules={osRules}
+                  loadingOsRules={loadingOsRules}
+                  onRefreshOsRules={() => void refreshOsRules()}
+                  onRemoveOsNetpulseRule={(name) => void handleRemoveOsNetpulseRule(name)}
+                  onClearFirewallHistory={() => void handleClearFirewallHistory()}
+                />
+              )}
+              {viewMode === "shield" && (
+                <ShieldView
+                  status={shieldStatus}
+                  toggling={togglingShield}
+                  onToggleEnabled={(en) => void handleToggleShieldEnabled(en)}
+                  onUpdateCategories={(cats) => void handleUpdateShieldCategories(cats)}
+                  onAddCustomDomain={handleAddShieldCustomDomain}
+                  onRemoveCustomDomain={handleRemoveShieldCustomDomain}
+                  onResetStats={() => void handleResetShieldStats()}
+                  onTestBlock={() => void handleTestShieldBlock()}
                 />
               )}
               {viewMode === "lan" && (

@@ -466,7 +466,16 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
         });
     }
 
-    let bin = if parsed.is_ipv6() { "ip6tables" } else { "iptables" };
+    let bin_name = if parsed.is_ipv6() { "ip6tables" } else { "iptables" };
+    let Some(bin) = resolve_sbin_binary(bin_name) else {
+        return Ok(PolicyResult {
+            success: false,
+            message: format!(
+                "No se encontró el binario {} en /usr/sbin o /sbin.",
+                bin_name
+            ),
+        });
+    };
     let ip_str = parsed.to_string();
 
     tokio::task::spawn_blocking(move || {
@@ -479,25 +488,25 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
         ];
 
         if blocked {
-            let out_ok = ensure_rule_present(bin, &out_spec);
-            let in_ok = ensure_rule_present(bin, &in_spec);
+            let out_ok = ensure_rule_present(&bin, &out_spec);
+            let in_ok = ensure_rule_present(&bin, &in_spec);
             PolicyResult {
                 success: out_ok && in_ok,
                 message: if out_ok && in_ok {
-                    format!("{}: tráfico bloqueado hacia {}", bin, ip_str)
+                    format!("{}: tráfico bloqueado hacia {}", bin_name, ip_str)
                 } else {
-                    format!("No se pudo aplicar la regla en {} para {}", bin, ip_str)
+                    format!("No se pudo aplicar la regla en {} para {}", bin_name, ip_str)
                 },
             }
         } else {
-            let out_removed = remove_all_matching_rules(bin, &out_spec);
-            let in_removed = remove_all_matching_rules(bin, &in_spec);
+            let out_removed = remove_all_matching_rules(&bin, &out_spec);
+            let in_removed = remove_all_matching_rules(&bin, &in_spec);
             PolicyResult {
                 success: out_removed && in_removed,
                 message: if out_removed && in_removed {
-                    format!("{}: tráfico restaurado para {}", bin, ip_str)
+                    format!("{}: tráfico restaurado para {}", bin_name, ip_str)
                 } else {
-                    format!("Error al eliminar regla de {} para {}", bin, ip_str)
+                    format!("Error al eliminar regla de {} para {}", bin_name, ip_str)
                 },
             }
         }
@@ -543,4 +552,177 @@ fn remove_all_matching_rules(bin: &str, spec: &[&str]) -> bool {
         }
     }
     !rule_exists(bin, spec)
+}
+
+fn resolve_sbin_binary(name: &str) -> Option<String> {
+    for prefix in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+        let p = format!("{}/{}", prefix, name);
+        if std::path::Path::new(&p).is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Reads active DROP/REJECT rules from Linux `iptables-save` and `ip6tables-save`.
+pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesResponse, String> {
+    let elevated = is_elevated();
+
+    tokio::task::spawn_blocking(move || {
+        use crate::models::{OsBlockedRule, OsFirewallRulesResponse};
+
+        if !elevated {
+            return OsFirewallRulesResponse {
+                supported: true,
+                platform: "linux".to_string(),
+                rules: vec![],
+                message: Some(
+                    "En Linux se requiere root (sudo) para leer las tablas activas de iptables/ip6tables."
+                        .to_string(),
+                ),
+            };
+        }
+
+        let mut rules: Vec<OsBlockedRule> = Vec::new();
+        for (bin_name, family) in [("iptables-save", "IPv4"), ("ip6tables-save", "IPv6")] {
+            let Some(bin_path) = resolve_sbin_binary(bin_name) else {
+                continue;
+            };
+            let Ok(output) = Command::new(bin_path).output() else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            for (line_idx, line) in text.lines().enumerate() {
+                let l = line.trim();
+                if !l.starts_with("-A ") {
+                    continue;
+                }
+                if !l.contains("-j DROP") && !l.contains("-j REJECT") {
+                    continue;
+                }
+
+                let tokens = split_iptables_tokens(l);
+                let chain = tokens.get(1).map(|s| s.as_str()).unwrap_or("OTHER");
+                let direction = match chain {
+                    "OUTPUT" => "outbound",
+                    "INPUT" => "inbound",
+                    _ => "both",
+                };
+
+                let mut remote_ip: Option<String> = None;
+                let mut proto = "ANY".to_string();
+                let mut comment: Option<String> = None;
+
+                let mut i = 2usize;
+                while i + 1 < tokens.len() {
+                    match tokens[i].as_str() {
+                        "-d" | "-s" => {
+                            remote_ip = Some(tokens[i + 1].clone());
+                            i += 2;
+                        }
+                        "-p" => {
+                            proto = tokens[i + 1].to_uppercase();
+                            i += 2;
+                        }
+                        "--comment" => {
+                            comment = Some(tokens[i + 1].clone());
+                            i += 2;
+                        }
+                        _ => {
+                            i += 1;
+                        }
+                    }
+                }
+
+                let is_netpulse = comment
+                    .as_deref()
+                    .map(|c| c.starts_with("NetPulse_"))
+                    .unwrap_or(false);
+                let display_name = comment
+                    .clone()
+                    .unwrap_or_else(|| format!("{} {} ({})", family, chain, line_idx));
+
+                rules.push(OsBlockedRule {
+                    id: format!("linux-{}-{}-{}", family, chain, line_idx),
+                    name: display_name,
+                    direction: direction.to_string(),
+                    program: None,
+                    remote_addresses: remote_ip,
+                    protocol: proto,
+                    enabled: true,
+                    source: if is_netpulse { "netpulse" } else { "system" }.to_string(),
+                    can_remove: is_netpulse && elevated,
+                });
+            }
+        }
+
+        rules.sort_by(|a, b| {
+            let a_np = a.source == "netpulse";
+            let b_np = b.source == "netpulse";
+            b_np.cmp(&a_np).then(a.name.cmp(&b.name))
+        });
+
+        let total = rules.len();
+        OsFirewallRulesResponse {
+            supported: true,
+            platform: "linux".to_string(),
+            rules,
+            message: Some(format!(
+                "{} reglas DROP/REJECT activas leídas desde iptables/ip6tables.",
+                total
+            )),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Safely removes ONLY NetPulse-created IP rules (`NetPulse_<ip>`) on Linux.
+pub async fn remove_netpulse_rule(rule_name: &str) -> Result<PolicyResult, String> {
+    let Some(ip_part) = rule_name.trim().strip_prefix("NetPulse_") else {
+        return Ok(PolicyResult {
+            success: false,
+            message: "Por seguridad, solo se pueden eliminar reglas creadas por NetPulse (prefijo NetPulse_)."
+                .to_string(),
+        });
+    };
+    apply_host_block(ip_part, false).await
+}
+
+/// Splits an `iptables-save` line while preserving quoted arguments like `--comment "Allow SSH"`.
+fn split_iptables_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }

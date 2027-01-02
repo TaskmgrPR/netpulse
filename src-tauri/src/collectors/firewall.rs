@@ -1,6 +1,6 @@
-//! Cross-platform firewall policy dispatcher (Windows Firewall / Linux nftables).
+//! Cross-platform firewall policy dispatcher & live OS blocked-rule reader (Windows Firewall / Linux iptables).
 
-use crate::models::{FirewallPolicy, PolicyResult};
+use crate::models::{FirewallPolicy, OsFirewallRulesResponse, PolicyResult};
 
 pub async fn apply_app_policy(
     app_id: &str,
@@ -31,5 +31,35 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
     Ok(PolicyResult {
         success: false,
         message: format!("OS no soportado para bloqueo={} ({})", blocked, ip),
+    })
+}
+
+pub async fn list_os_blocked_rules() -> Result<OsFirewallRulesResponse, String> {
+    #[cfg(target_os = "windows")]
+    return crate::collectors::windows::list_os_blocked_rules().await;
+
+    #[cfg(target_os = "linux")]
+    return crate::collectors::linux::list_os_blocked_rules().await;
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    Ok(OsFirewallRulesResponse {
+        supported: false,
+        platform: "other".to_string(),
+        rules: vec![],
+        message: Some("Lectura de reglas del firewall no soportada en esta plataforma.".to_string()),
+    })
+}
+
+pub async fn remove_netpulse_rule(rule_name: &str) -> Result<PolicyResult, String> {
+    #[cfg(target_os = "windows")]
+    return crate::collectors::windows::remove_netpulse_rule(rule_name).await;
+
+    #[cfg(target_os = "linux")]
+    return crate::collectors::linux::remove_netpulse_rule(rule_name).await;
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    Ok(PolicyResult {
+        success: false,
+        message: format!("OS no soportado para eliminar regla {}", rule_name),
     })
 }

@@ -4,9 +4,11 @@ import {
   Bell,
   Globe2,
   Laptop,
+  Minimize2,
   Network,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   Wifi,
 } from "lucide-react";
 import { EngineStatus, ViewMode } from "../types/telemetry";
@@ -17,8 +19,13 @@ interface SidebarProps {
   engineStatus: EngineStatus | null;
   alertCount: number;
   blockedCount: number;
+  shieldBlockedCount: number;
+  shieldEnabled: boolean;
   lanCount: number;
   appCount: number;
+  minimizeToTray: boolean;
+  trayAvailable: boolean;
+  onToggleMinimizeToTray: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -27,15 +34,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   engineStatus,
   alertCount,
   blockedCount,
+  shieldBlockedCount,
+  shieldEnabled,
   lanCount,
   appCount,
+  minimizeToTray,
+  trayAvailable,
+  onToggleMinimizeToTray,
 }) => {
   const navItems: Array<{
     id: ViewMode;
     label: string;
     icon: React.ReactNode;
     badge?: number;
-    badgeTone?: "cyan" | "amber" | "rose" | "indigo";
+    badgeTone?: "cyan" | "amber" | "rose" | "indigo" | "emerald";
   }> = [
     {
       id: "topology",
@@ -53,6 +65,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: <Shield className="w-5 h-5" />,
       badge: blockedCount > 0 ? blockedCount : appCount,
       badgeTone: blockedCount > 0 ? "rose" : "cyan",
+    },
+    {
+      id: "shield",
+      label: "Escudo Web",
+      icon: <ShieldCheck className="w-5 h-5" />,
+      badge: shieldBlockedCount > 0 ? shieldBlockedCount : undefined,
+      badgeTone: shieldEnabled ? "emerald" : "amber",
     },
     {
       id: "lan",
@@ -87,7 +106,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         : "bg-cyan-500/15 text-cyan-300 border-cyan-500/30";
 
   return (
-    <aside className="w-[74px] lg:w-[216px] shrink-0 h-full glass-panel border-y-0 border-l-0 flex flex-col justify-between py-4 px-2.5 lg:px-3.5 select-none z-20">
+    <aside className="w-[74px] lg:w-[224px] shrink-0 h-full glass-panel border-y-0 border-l-0 flex flex-col justify-between py-4 px-2.5 lg:px-3.5 select-none z-20">
       <div>
         {/* Brand */}
         <div className="flex items-center gap-3 px-1.5 mb-7">
@@ -99,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="text-sm font-semibold tracking-wide text-white flex items-center gap-1.5">
               NetPulse
               <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/60">
-                v0.3.1
+                v0.4.0
               </span>
             </div>
             <div className="text-[11px] text-slate-400">Live Network Map</div>
@@ -115,9 +134,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 ? "bg-rose-500/20 text-rose-300 border-rose-500/30"
                 : item.badgeTone === "amber"
                   ? "bg-amber-500/20 text-amber-300 border-amber-500/30"
-                  : item.badgeTone === "indigo"
-                    ? "bg-indigo-500/20 text-indigo-300 border-indigo-500/30"
-                    : "bg-cyan-500/15 text-cyan-300 border-cyan-500/25";
+                  : item.badgeTone === "emerald"
+                    ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+                    : item.badgeTone === "indigo"
+                      ? "bg-indigo-500/20 text-indigo-300 border-indigo-500/30"
+                      : "bg-cyan-500/15 text-cyan-300 border-cyan-500/25";
 
             return (
               <button
@@ -149,7 +170,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <span
                     className={`hidden lg:inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 text-[11px] font-mono-num rounded-full border ${badgeClasses}`}
                   >
-                    {item.badge}
+                    {item.badge > 999 ? "999+" : item.badge}
                   </span>
                 )}
               </button>
@@ -158,8 +179,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
       </div>
 
-      {/* Engine Status Footer */}
-      <div className="space-y-2.5">
+      {/* System Tray + Engine Status Footer */}
+      <div className="space-y-2">
+        <button
+          onClick={onToggleMinimizeToTray}
+          disabled={!trayAvailable}
+          title={
+            !trayAvailable
+              ? "Este escritorio no soporta ícono de bandeja (AppIndicator); cerrar (X) saldrá normalmente"
+              : minimizeToTray
+                ? "Al cerrar (X) se minimiza en la bandeja del sistema (clic para desactivar)"
+                : "Al cerrar (X) se cierra la app por completo (clic para minimizar a bandeja)"
+          }
+          className={`w-full flex items-center justify-center lg:justify-between gap-2 px-2.5 py-2 rounded-xl border text-[11px] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+            trayAvailable && minimizeToTray
+              ? "bg-cyan-500/10 border-cyan-400/25 text-cyan-200"
+              : "bg-slate-900/70 border-slate-800/80 text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden lg:inline">
+              {trayAvailable ? "Minimizar en tray" : "Tray no disp."}
+            </span>
+          </span>
+          <span
+            className={`hidden lg:inline-block text-[10px] font-mono-num font-semibold ${
+              trayAvailable && minimizeToTray ? "text-emerald-300" : "text-slate-500"
+            }`}
+          >
+            {trayAvailable ? (minimizeToTray ? "ON" : "OFF") : "N/A"}
+          </span>
+        </button>
+
         <div
           className="rounded-xl p-2.5 lg:p-3 bg-slate-900/70 border border-slate-800/80"
           title={engineStatus?.message ?? "Estado del motor de telemetría"}
@@ -187,7 +239,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           <div className="hidden lg:grid grid-cols-2 gap-1.5 mt-2.5 text-[10px] text-slate-400">
             <StatusDot label="Sockets" on={Boolean(engineStatus?.ipHelperActive)} />
-            <StatusDot label="LAN" on={Boolean(engineStatus?.lanScannerActive)} />
+            <StatusDot label="Shield" on={shieldEnabled} />
             <StatusDot label="MMDB" on={Boolean(engineStatus?.geoipLoaded)} />
             <StatusDot label="Firewall" on={Boolean(engineStatus?.firewallReady)} />
           </div>
@@ -195,7 +247,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {mode === "mock" && (
             <div className="hidden lg:flex items-start gap-1.5 mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] text-slate-400 leading-snug">
               <ShieldAlert className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
-              <span>Simulador activo. Listo para colectores Rust en Windows.</span>
+              <span>Simulador activo. Ejecuta la app nativa para telemetría real.</span>
             </div>
           )}
         </div>

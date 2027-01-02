@@ -454,10 +454,19 @@ impl TelemetryEngine {
                 tot.1 = tot.1.saturating_add(tx_bps);
 
                 let g = geo_map.get(&ip);
+                let hostname = g.and_then(|v| v.hostname.clone());
+                let mut reputation = g
+                    .map(|v| v.reputation.clone())
+                    .unwrap_or_else(|| "neutral".to_string());
+                if let Some(ref hname) = hostname {
+                    if crate::collectors::shield::is_hostname_suspicious_passive(hname) {
+                        reputation = "suspicious".to_string();
+                    }
+                }
                 RemoteHostNode {
                     id,
                     ip: ip.clone(),
-                    hostname: g.and_then(|v| v.hostname.clone()),
+                    hostname,
                     country_code: g
                         .map(|v| v.country_code.clone())
                         .unwrap_or_else(|| "UN".to_string()),
@@ -473,9 +482,7 @@ impl TelemetryEngine {
                     tx_bps,
                     total_rx_bytes: tot.0,
                     total_tx_bytes: tot.1,
-                    reputation: g
-                        .map(|v| v.reputation.clone())
-                        .unwrap_or_else(|| "neutral".to_string()),
+                    reputation,
                     blocked: blocked_ips.contains(&ip),
                 }
             })
