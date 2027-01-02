@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use crate::collectors::shield::validate_domain;
 use crate::collectors::storage;
 
-const MAX_IMPORTED_DOMAINS: usize = 900_000;
-const MAX_SINGLE_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MB cap per local file
+const MAX_IMPORTED_DOMAINS: usize = 1_500_000;
+const MAX_SINGLE_FILE_BYTES: u64 = 30 * 1024 * 1024; // 30 MB cap per local file
 
 pub const MALWARE_PHISHING_DOMAINS: &[&str] = &[
     "malware-test.netpulse.local",

@@ -1934,13 +1934,15 @@ fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<bool, String> {
         return Err("Set-DnsClientServerAddress IPv4 devolvió error (requiere Administrador).".to_string());
     }
 
-    // Step 2 (best-effort): Apply IPv6 DNS -> ::1 ONLY if ms_tcpip6 is enabled on this NIC
+    // Step 2 (best-effort): Apply IPv6 DNS -> ::1 ONLY if ms_tcpip6 is enabled on this NIC.
+    // Note: Get-NetAdapterBinding only accepts `-Name` (NOT `-InterfaceIndex`), so resolve the
+    // adapter name from InterfaceIndex first, then apply BOTH 127.0.0.1 and ::1 cleanly.
     if !backup.windows_v6_switched {
         return Ok(false);
     }
 
     let script_v6 = format!(
-        "$b = Get-NetAdapterBinding -InterfaceIndex {} -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue; if ($b -and $b.Enabled) {{ Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @('::1') -ErrorAction Stop; Clear-DnsClientCache; exit 0 }} else {{ exit 2 }}",
+        "$a = Get-NetAdapter -InterfaceIndex {} -ErrorAction SilentlyContinue; if (-not $a) {{ exit 2 }}; $b = Get-NetAdapterBinding -Name $a.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue; if ($b -and $b.Enabled) {{ Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @('127.0.0.1','::1') -ErrorAction Stop; Clear-DnsClientCache; exit 0 }} else {{ exit 2 }}",
         if_index, if_index
     );
     let v6_ok = Command::new(&ps)
