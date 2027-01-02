@@ -414,7 +414,7 @@ impl ShieldManager {
             self.recent_queries.read().await.iter().cloned().collect();
         let blocklists_dir = blocklist_data::blocklists_dir()
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "%APPDATA%\\NetPulse\\blocklists".to_string());
+            .unwrap_or_else(|| "%APPDATA%\\LumenVein\\blocklists".to_string());
 
         let mut top_domains: Vec<ShieldDomainCount> = st
             .domain_hits
@@ -430,7 +430,7 @@ impl ShieldManager {
 
         let effective_msg = if recovery_pending {
             Some(
-                "Se detectó un respaldo DNS pendiente de una sesión anterior. Ejecuta NetPulse como Administrador/sudo y pulsa Restaurar DNS."
+                "Se detectó un respaldo DNS pendiente de una sesión anterior. Ejecuta LumenVein como Administrador/sudo y pulsa Restaurar DNS."
                     .to_string(),
             )
         } else if self.state_was_corrupted.load(Ordering::Relaxed) && message.is_none() {
@@ -519,14 +519,14 @@ impl ShieldManager {
         if self.runtime.lock().await.is_some() {
             return PolicyResult {
                 success: true,
-                message: "NetPulse Shield ya está activo filtrando DNS en 127.0.0.1:53.".to_string(),
+                message: "LumenVein Shield ya está activo filtrando DNS en 127.0.0.1:53.".to_string(),
             };
         }
 
         if !crate::collectors::is_elevated() {
             return PolicyResult {
                 success: false,
-                message: "Ejecuta NetPulse como Administrador (o sudo en Linux) para activar el Escudo DNS local."
+                message: "Ejecuta LumenVein como Administrador (o sudo en Linux) para activar el Escudo DNS local."
                     .to_string(),
             };
         }
@@ -659,7 +659,7 @@ impl ShieldManager {
                 }
                 return PolicyResult {
                     success: false,
-                    message: format!("No se pudo redirigir el DNS del sistema a NetPulse: {}", e),
+                    message: format!("No se pudo redirigir el DNS del sistema a LumenVein: {}", e),
                 };
             }
         };
@@ -736,7 +736,7 @@ impl ShieldManager {
         PolicyResult {
             success: true,
             message: format!(
-                "NetPulse Shield activo ({} · UDP+TCP · upstream {}). Consultas sospechosas bloqueadas y contadas en vivo.",
+                "LumenVein Shield activo ({} · UDP+TCP · upstream {}). Consultas sospechosas bloqueadas y contadas en vivo.",
                 if ipv6_actually_protected {
                     "IPv4 + IPv6"
                 } else {
@@ -1093,7 +1093,7 @@ impl ShieldManager {
         if self.runtime.lock().await.is_none() {
             return PolicyResult {
                 success: false,
-                message: "Activa NetPulse Shield primero para probar el bloqueo DNS en vivo."
+                message: "Activa LumenVein Shield primero para probar el bloqueo DNS en vivo."
                     .to_string(),
             };
         }
@@ -1849,7 +1849,7 @@ if ($adapter -and $adapter.InterfaceGuid) {
         .collect();
     if !raw_v4.is_empty() && raw_v4.iter().all(|ip| ip.is_loopback()) {
         return Err(
-            "El adaptador de red ya apunta a 127.0.0.1 (posible sesión previa o filtro DNS activo). Restaura el DNS del adaptador a automático (DHCP) antes de activar NetPulse Shield."
+            "El adaptador de red ya apunta a 127.0.0.1 (posible sesión previa o filtro DNS activo). Restaura el DNS del adaptador a automático (DHCP) antes de activar LumenVein Shield."
                 .to_string(),
         );
     }
@@ -2153,7 +2153,7 @@ fn detect_os_dns_backup() -> Result<DnsBackup, String> {
 
     if original.contains(NETPULSE_RESOLV_MARKER) {
         return Err(
-            "/etc/resolv.conf ya tiene el marcador de NetPulse Shield (posible cierre inesperado previo). Restaura /etc/resolv.conf antes de activar."
+            "/etc/resolv.conf ya tiene el marcador de LumenVein/NetPulse Shield (posible cierre inesperado previo). Restaura /etc/resolv.conf antes de activar."
                 .to_string(),
         );
     }
@@ -2299,7 +2299,7 @@ fn emergency_reset_os_dns_blocking() -> Result<String, String> {
                 .unwrap_or(false);
             let _ = Command::new(&bin).arg("flush-caches").status();
             if ok {
-                let _ = std::fs::remove_file("/var/lib/netpulse/dns_recovery_pending");
+                storage::sync_root_recovery_marker(false);
                 return Ok(format!("resolvectl revert {}", link));
             }
         }
@@ -2326,7 +2326,7 @@ fn emergency_reset_os_dns_blocking() -> Result<String, String> {
             let _ = std::fs::write("/etc/resolv.conf", format!("{}\n", cleaned.join("\n")));
         }
     }
-    let _ = std::fs::remove_file("/var/lib/netpulse/dns_recovery_pending");
+    storage::sync_root_recovery_marker(false);
     Ok("DNS de Linux restablecido".to_string())
 }
 

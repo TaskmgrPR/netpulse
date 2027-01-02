@@ -60,7 +60,7 @@ export class TelemetryBridge {
     bundledDomainCount: 412,
     importedDomainCount: 0,
     importedFileCount: 0,
-    blocklistsDir: "%APPDATA%\\NetPulse\\blocklists",
+    blocklistsDir: "%APPDATA%\\LumenVein\\blocklists",
     totalQueriesSeen: 0,
     totalBlocked: 0,
     categoryCounts: {
@@ -330,8 +330,8 @@ export class TelemetryBridge {
     return {
       success: true,
       message: enabled
-        ? "Simulador: NetPulse Shield activo (127.0.0.1:53)."
-        : "Simulador: NetPulse Shield desactivado.",
+        ? "Simulador: LumenVein Shield activo (127.0.0.1:53)."
+        : "Simulador: LumenVein Shield desactivado.",
     };
   }
 

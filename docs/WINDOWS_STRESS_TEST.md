@@ -14,7 +14,7 @@ All tests target **only local loopback (`127.0.0.1:53`)** using the reproducible
 | **OS** | Windows x64 (Administrator / `LIVE · ETW` active) |
 | **Date** | 2027-01-02 |
 | **Target Endpoint** | `127.0.0.1:53` (LumenVein Shield local DNS Sinkhole) |
-| **Blocklists Active** | Built-in categories + local `.txt` blocklists (`%APPDATA%\NetPulse\blocklists\`) |
+| **Blocklists Active** | Built-in categories + local `.txt` blocklists (`%APPDATA%\LumenVein\blocklists\`, auto-migrated from legacy `%APPDATA%\NetPulse\blocklists\`) |
 | **Client Harness** | PowerShell `RunspacePool` raw RFC 1035 UDP/53 (`scripts/stress-test-shield.ps1`) |
 
 ---

@@ -639,7 +639,7 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
           title={
             mmdbLoaded
               ? "Usando base local MaxMind/DB-IP .mmdb (100% offline, cero fugas de IP)"
-              : "100% Offline con base integrada de prefijos. Coloca GeoLite2-City.mmdb en %APPDATA%\\NetPulse\\geoip\\ o ~/.config/netpulse/geoip/ para precision exacta por ciudad."
+              : "100% Offline con base integrada de prefijos. Coloca GeoLite2-City.mmdb en %APPDATA%\\LumenVein\\geoip\\ o ~/.config/lumenvein/geoip/ para precision exacta por ciudad."
           }
         >
           <Lock className="w-3 h-3" />

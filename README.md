@@ -28,8 +28,8 @@
 - **100% Offline World GeoIP Map (Natural Earth 1:50m):** embedded vector cartography (`world-atlas` + `d3-geo`), geodesic arcs, up to **1200% zoom**, anti-overlap *spiderfy*, and manual **Local Pin** picker. **Zero outbound HTTP calls** — never sends your IPs to external services.
   - Built-in offline IPv4/IPv6 prefix & RIR database.
   - **Optional (city-level offline accuracy):** place `GeoLite2-City.mmdb` (or `dbip-city-lite.mmdb`) and `GeoLite2-ASN.mmdb` in:
-    - **Windows:** `%APPDATA%\NetPulse\geoip\`
-    - **Linux:** `~/.config/netpulse/geoip/`
+    - **Windows:** `%APPDATA%\LumenVein\geoip\` *(auto-migrated from legacy `%APPDATA%\NetPulse\`)*
+    - **Linux:** `~/.config/lumenvein/geoip/` *(auto-migrated from legacy `~/.config/netpulse/`)*
 - **LumenVein Shield (100% Offline Local DNS Blocker):** dual-stack **UDP + TCP `:53`** DNS sinkhole (`127.0.0.1:53` + `[::1]:53`) in Rust with live exact hit counter, real-time DNS Query Feed (Allowed + Blocked) with 1-click blocking, built-in category filters (malware, pop-unders/IP loggers, trackers, 150+ adult portals), local `.txt`/`.hosts`/AdBlock `||domain^` loader (up to **900,000 domains** with HTML-file detection), anti-DoH canary (`use-application-dns.net`), Linux `resolvectl` support, Wi-Fi/NIC roaming watchdog, and crash-safe DNS restoration.
 - **Native OS Firewall, Live OS Rules & History:**
   - **Windows Defender Firewall Native COM API (`INetFwPolicy2` / `INetFwRule` / `IEnumVARIANT`):** creates, lists, and deletes firewall rules directly over COM — **zero `netsh.exe` or `powershell.exe` subprocesses** — with executable path canonicalization, protected OS binary blocklist, and atomic outbound/inbound rollback.

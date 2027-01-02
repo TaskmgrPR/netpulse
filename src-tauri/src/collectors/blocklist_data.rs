@@ -1,8 +1,9 @@
 //! Curated 100% offline domain blocklists + safe local `.txt` blocklist file loader.
 //!
 //! Supports standard offline blocklist files placed in:
-//! - Windows: `%APPDATA%\NetPulse\blocklists\*.txt`
-//! - Linux:   `~/.config/netpulse/blocklists/*.txt`
+//! - Windows: `%APPDATA%\LumenVein\blocklists\*.txt`
+//! - Linux:   `~/.config/lumenvein/blocklists/*.txt`
+//! (Existing files in legacy `NetPulse\blocklists` are migrated automatically on first launch.)
 //! Accepted formats: hosts (`0.0.0.0 domain`), AdGuard/EasyList (`||domain^`), or plain domain per line.
 
 use std::collections::HashSet;

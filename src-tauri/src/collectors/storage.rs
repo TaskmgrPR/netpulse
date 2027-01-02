@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +25,7 @@ const MAX_SHIELD_EVENTS: usize = 200;
 
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static LEGACY_MIGRATED: OnceLock<()> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -90,41 +91,119 @@ impl Default for PersistedShieldState {
 
 pub fn data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
-    let base = std::env::var("APPDATA")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|a| PathBuf::from(a).join("NetPulse"));
+    let (base, legacy) = {
+        let appdata = std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        (
+            appdata.as_ref().map(|a| PathBuf::from(a).join("LumenVein")),
+            appdata.map(|a| PathBuf::from(a).join("NetPulse")),
+        )
+    };
 
     #[cfg(not(target_os = "windows"))]
-    let base = resolve_unix_data_dir();
+    let (base, legacy) = resolve_unix_data_dirs();
 
     if let Some(ref dir) = base {
         let _ = fs::create_dir_all(dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // Issue #25: `/var/lib/netpulse` is 0o755 so unprivileged launches can read the public
+            // Issue #25: `/var/lib/lumenvein` is 0o755 so unprivileged launches can read the public
             // `dns_recovery_pending` marker while JSON state files stay strictly 0o600!
-            let mode = if dir == &PathBuf::from("/var/lib/netpulse") {
+            let mode = if dir == &PathBuf::from("/var/lib/lumenvein") {
                 0o755
             } else {
                 0o700
             };
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
         }
+        if let Some(ref legacy_dir) = legacy {
+            LEGACY_MIGRATED.get_or_init(|| {
+                migrate_legacy_data(legacy_dir, dir);
+            });
+        }
     }
     base
 }
 
+/// Non-destructively copies existing state files, `blocklists/`, and `geoip/` from the legacy
+/// `NetPulse` directory into the canonical `LumenVein` directory without overwriting newer files
+/// and without following symlinks.
+fn migrate_legacy_data(legacy_dir: &Path, new_dir: &Path) {
+    if legacy_dir == new_dir {
+        return;
+    }
+    let Ok(legacy_meta) = fs::symlink_metadata(legacy_dir) else {
+        return;
+    };
+    if legacy_meta.file_type().is_symlink() || !legacy_meta.is_dir() {
+        return;
+    }
+
+    let _ = fs::create_dir_all(new_dir);
+
+    for filename in ["settings.json", "firewall_history.json", "shield_state.json"] {
+        copy_regular_file_if_missing(&legacy_dir.join(filename), &new_dir.join(filename), true);
+    }
+
+    for subdir in ["blocklists", "geoip"] {
+        let src_sub = legacy_dir.join(subdir);
+        let Ok(sub_meta) = fs::symlink_metadata(&src_sub) else {
+            continue;
+        };
+        if sub_meta.file_type().is_symlink() || !sub_meta.is_dir() {
+            continue;
+        }
+        let dst_sub = new_dir.join(subdir);
+        if fs::create_dir_all(&dst_sub).is_err() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&src_sub) {
+            for entry in entries.flatten() {
+                let src_file = entry.path();
+                let Some(file_name) = src_file.file_name() else {
+                    continue;
+                };
+                copy_regular_file_if_missing(&src_file, &dst_sub.join(file_name), false);
+            }
+        }
+    }
+}
+
+fn copy_regular_file_if_missing(src: &Path, dst: &Path, private_mode: bool) {
+    if dst.exists() {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    if fs::copy(src, dst).is_ok() {
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        let _ = private_mode;
+    }
+}
+
 #[cfg(unix)]
-fn resolve_unix_data_dir() -> Option<PathBuf> {
+fn resolve_unix_data_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
     use std::os::unix::fs::MetadataExt;
 
     let euid = get_unix_euid();
-    // Issue #31: Always use ONE canonical root directory (`/var/lib/netpulse`) when euid == 0
+    // Issue #31: Always use ONE canonical root directory (`/var/lib/lumenvein`) when euid == 0
     // regardless of whether invoked via `sudo`, `sudo -i`, `sudo -H`, or `su -`!
     if euid == 0 {
-        return Some(PathBuf::from("/var/lib/netpulse"));
+        return (
+            Some(PathBuf::from("/var/lib/lumenvein")),
+            Some(PathBuf::from("/var/lib/netpulse")),
+        );
     }
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
@@ -132,12 +211,15 @@ fn resolve_unix_data_dir() -> Option<PathBuf> {
             let home_path = PathBuf::from(trimmed);
             if let Ok(meta) = fs::metadata(&home_path) {
                 if meta.uid() == euid {
-                    return Some(home_path.join(".config").join("netpulse"));
+                    return (
+                        Some(home_path.join(".config").join("lumenvein")),
+                        Some(home_path.join(".config").join("netpulse")),
+                    );
                 }
             }
         }
     }
-    None
+    (None, None)
 }
 
 #[cfg(unix)]
@@ -215,7 +297,7 @@ fn write_json_atomic<T: Serialize>(filename: &str, value: &T) -> Result<(), Stri
     let _guard = lock.lock().map_err(|_| "Storage lock poisoned".to_string())?;
 
     let Some(dir) = data_dir() else {
-        return Err("No se pudo resolver el directorio de configuración de NetPulse.".to_string());
+        return Err("No se pudo resolver el directorio de configuración de LumenVein.".to_string());
     };
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join(filename);
@@ -329,7 +411,7 @@ pub fn save_shield_state(state: &PersistedShieldState) -> Result<(), String> {
     res
 }
 
-/// Issue #25: Keeps a tiny world-readable marker in `/var/lib/netpulse/dns_recovery_pending`
+/// Issue #25: Keeps a tiny world-readable marker in `/var/lib/lumenvein/dns_recovery_pending`
 /// (zero sensitive data) so unprivileged desktop launches still see the `recoveryPending` banner
 /// even when Shield ran under `sudo` with root-owned 0o600 state files.
 pub fn sync_root_recovery_marker(pending: bool) {
@@ -339,8 +421,9 @@ pub fn sync_root_recovery_marker(pending: bool) {
         if get_unix_euid() != 0 {
             return;
         }
-        let dir = PathBuf::from("/var/lib/netpulse");
+        let dir = PathBuf::from("/var/lib/lumenvein");
         let marker = dir.join("dns_recovery_pending");
+        let legacy_marker = PathBuf::from("/var/lib/netpulse/dns_recovery_pending");
         if pending {
             let _ = fs::create_dir_all(&dir);
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
@@ -349,6 +432,7 @@ pub fn sync_root_recovery_marker(pending: bool) {
             }
         } else {
             let _ = fs::remove_file(&marker);
+            let _ = fs::remove_file(&legacy_marker);
         }
     }
     #[cfg(not(unix))]
@@ -360,10 +444,60 @@ pub fn sync_root_recovery_marker(pending: bool) {
 pub fn has_root_recovery_marker() -> bool {
     #[cfg(unix)]
     {
-        PathBuf::from("/var/lib/netpulse/dns_recovery_pending").is_file()
+        PathBuf::from("/var/lib/lumenvein/dns_recovery_pending").is_file()
+            || PathBuf::from("/var/lib/netpulse/dns_recovery_pending").is_file()
     }
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_legacy_data_copies_files_and_subdirs_without_overwriting() {
+        let base = std::env::temp_dir().join(format!("lumenvein-mig-test-{}", now_nanos()));
+        let legacy = base.join("NetPulse");
+        let target = base.join("LumenVein");
+
+        fs::create_dir_all(legacy.join("blocklists")).unwrap();
+        fs::create_dir_all(legacy.join("geoip")).unwrap();
+        fs::write(legacy.join("settings.json"), r#"{"minimizeToTray":true}"#).unwrap();
+        fs::write(legacy.join("firewall_history.json"), "[]").unwrap();
+        fs::write(legacy.join("shield_state.json"), r#"{"totalBlocked":42}"#).unwrap();
+        fs::write(
+            legacy.join("blocklists").join("custom.txt"),
+            "0.0.0.0 bad.example\n",
+        )
+        .unwrap();
+        fs::write(legacy.join("geoip").join("GeoLite2-City.mmdb"), b"mock-mmdb").unwrap();
+
+        // Pre-create one target file to ensure migration never overwrites newer LumenVein data
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("settings.json"), r#"{"minimizeToTray":false}"#).unwrap();
+
+        migrate_legacy_data(&legacy, &target);
+
+        assert_eq!(
+            fs::read_to_string(target.join("settings.json")).unwrap(),
+            r#"{"minimizeToTray":false}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("shield_state.json")).unwrap(),
+            r#"{"totalBlocked":42}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("blocklists").join("custom.txt")).unwrap(),
+            "0.0.0.0 bad.example\n"
+        );
+        assert_eq!(
+            fs::read(target.join("geoip").join("GeoLite2-City.mmdb")).unwrap(),
+            b"mock-mmdb"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

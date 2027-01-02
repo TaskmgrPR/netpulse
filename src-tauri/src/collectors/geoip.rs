@@ -5,9 +5,9 @@
 //! - Zero outbound HTTP/HTTPS telemetry requests are made from this module.
 //! - Resolution order:
 //!   1. Local offline MaxMind / DB-IP `.mmdb` databases if placed in:
-//!      - Windows: `%APPDATA%\NetPulse\geoip\` (`GeoLite2-City.mmdb`, `GeoLite2-ASN.mmdb`, or `dbip-city-lite.mmdb`)
-//!      - Linux:   `~/.config/netpulse/geoip/`
-//!      - Or `./geoip/` next to the binary / `$NETPULSE_GEOIP_DIR`
+//!      - Windows: `%APPDATA%\LumenVein\geoip\` (`GeoLite2-City.mmdb`, `GeoLite2-ASN.mmdb`, or `dbip-city-lite.mmdb`)
+//!      - Linux:   `~/.config/lumenvein/geoip/`
+//!      - Or `./geoip/` next to the binary / `$LUMENVEIN_GEOIP_DIR` (legacy `NetPulse` paths also supported)
 //!   2. Built-in offline IPv4 CIDR/prefix database (major cloud/CDN/ISP blocks + RIR regions)
 //!   3. Non-blocking local OS reverse DNS (`dns_lookup::lookup_addr`) cached in memory.
 
@@ -85,17 +85,21 @@ static RDNS_WORKER_TX: OnceLock<SyncSender<String>> = OnceLock::new();
 
 fn candidate_geoip_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(custom) = std::env::var("NETPULSE_GEOIP_DIR") {
-        if !custom.trim().is_empty() {
-            dirs.push(PathBuf::from(custom));
+    for env_key in ["LUMENVEIN_GEOIP_DIR", "NETPULSE_GEOIP_DIR"] {
+        if let Ok(custom) = std::env::var(env_key) {
+            if !custom.trim().is_empty() {
+                dirs.push(PathBuf::from(custom));
+            }
         }
     }
     #[cfg(target_os = "windows")]
     if let Ok(appdata) = std::env::var("APPDATA") {
+        dirs.push(PathBuf::from(&appdata).join("LumenVein").join("geoip"));
         dirs.push(PathBuf::from(appdata).join("NetPulse").join("geoip"));
     }
     #[cfg(not(target_os = "windows"))]
     if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join(".config").join("lumenvein").join("geoip"));
         dirs.push(PathBuf::from(home).join(".config").join("netpulse").join("geoip"));
     }
     if let Ok(exe) = std::env::current_exe() {
