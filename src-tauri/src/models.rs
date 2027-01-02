@@ -279,6 +279,8 @@ pub struct ShieldCategoryCounts {
     pub trackers: u64,
     pub adult: u64,
     pub custom: u64,
+    #[serde(default)]
+    pub imported: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +303,18 @@ pub struct ShieldBlockEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ShieldQueryEvent {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub domain: String,
+    pub query_type: String,
+    pub blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShieldStatus {
     pub enabled: bool,
     pub active_listening: bool,
@@ -311,10 +325,15 @@ pub struct ShieldStatus {
     pub categories: ShieldCategories,
     pub custom_domains: Vec<String>,
     pub bundled_domain_count: u32,
+    pub imported_domain_count: u32,
+    pub imported_file_count: u32,
+    pub blocklists_dir: String,
+    pub total_queries_seen: u64,
     pub total_blocked: u64,
     pub category_counts: ShieldCategoryCounts,
     pub top_blocked_domains: Vec<ShieldDomainCount>,
     pub recent_events: Vec<ShieldBlockEvent>,
+    pub recent_queries: Vec<ShieldQueryEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }

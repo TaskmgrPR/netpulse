@@ -180,6 +180,7 @@ pub fn run() {
             commands::remove_shield_custom_domain,
             commands::reset_shield_stats,
             commands::test_shield_block,
+            commands::reload_shield_blocklists,
             commands::get_app_settings,
             commands::set_minimize_to_tray,
         ])

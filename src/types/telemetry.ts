@@ -208,6 +208,7 @@ export interface ShieldCategoryCounts {
   trackers: number;
   adult: number;
   custom: number;
+  imported: number;
 }
 
 export interface ShieldDomainCount {
@@ -224,6 +225,15 @@ export interface ShieldBlockEvent {
   queryType: string;
 }
 
+export interface ShieldQueryEvent {
+  id: string;
+  timestampMs: number;
+  domain: string;
+  queryType: string;
+  blocked: boolean;
+  category?: string;
+}
+
 export interface ShieldStatus {
   enabled: boolean;
   activeListening: boolean;
@@ -234,10 +244,15 @@ export interface ShieldStatus {
   categories: ShieldCategories;
   customDomains: string[];
   bundledDomainCount: number;
+  importedDomainCount: number;
+  importedFileCount: number;
+  blocklistsDir: string;
+  totalQueriesSeen: number;
   totalBlocked: number;
   categoryCounts: ShieldCategoryCounts;
   topBlockedDomains: ShieldDomainCount[];
   recentEvents: ShieldBlockEvent[];
+  recentQueries: ShieldQueryEvent[];
   message?: string;
 }
 

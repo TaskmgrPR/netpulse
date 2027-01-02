@@ -37,6 +37,7 @@ export const App: React.FC = () => {
   const [loadingOsRules, setLoadingOsRules] = useState<boolean>(false);
   const [shieldStatus, setShieldStatus] = useState<ShieldStatus | null>(null);
   const [togglingShield, setTogglingShield] = useState<boolean>(false);
+  const [reloadingLists, setReloadingLists] = useState<boolean>(false);
   const [minimizeToTray, setMinimizeToTray] = useState<boolean>(true);
   const [trayAvailable, setTrayAvailable] = useState<boolean>(true);
 
@@ -206,6 +207,18 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleReloadBlocklists = async () => {
+    setReloadingLists(true);
+    try {
+      const res = await bridgeRef.current?.reloadShieldBlocklists();
+      if (res) showToast(res.message);
+      const st = await bridgeRef.current?.getShieldStatus();
+      if (st) setShieldStatus(st);
+    } finally {
+      setReloadingLists(false);
+    }
+  };
+
   const handleTestShieldBlock = async () => {
     const res = await bridgeRef.current?.testShieldBlock();
     if (res) showToast(res.message);
@@ -326,10 +339,12 @@ export const App: React.FC = () => {
                 <ShieldView
                   status={shieldStatus}
                   toggling={togglingShield}
+                  reloadingLists={reloadingLists}
                   onToggleEnabled={(en) => void handleToggleShieldEnabled(en)}
                   onUpdateCategories={(cats) => void handleUpdateShieldCategories(cats)}
                   onAddCustomDomain={handleAddShieldCustomDomain}
                   onRemoveCustomDomain={handleRemoveShieldCustomDomain}
+                  onReloadBlocklists={() => void handleReloadBlocklists()}
                   onResetStats={() => void handleResetShieldStats()}
                   onTestBlock={() => void handleTestShieldBlock()}
                 />

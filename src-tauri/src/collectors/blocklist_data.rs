@@ -1,0 +1,690 @@
+//! Curated 100% offline domain blocklists + safe local `.txt` blocklist file loader.
+//!
+//! Supports standard offline blocklist files placed in:
+//! - Windows: `%APPDATA%\NetPulse\blocklists\*.txt`
+//! - Linux:   `~/.config/netpulse/blocklists/*.txt`
+//! Accepted formats: hosts (`0.0.0.0 domain`), AdGuard/EasyList (`||domain^`), or plain domain per line.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use crate::collectors::shield::validate_domain;
+use crate::collectors::storage;
+
+const MAX_IMPORTED_DOMAINS: usize = 250_000;
+const MAX_SINGLE_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MB cap per local file
+
+pub const MALWARE_PHISHING_DOMAINS: &[&str] = &[
+    "malware-test.netpulse.local",
+    "phishing-test.netpulse.local",
+    // Cryptojackers / web miners
+    "coinhive.com",
+    "coin-hive.com",
+    "authedmine.com",
+    "cryptoloot.pro",
+    "crypto-loot.com",
+    "minero.cc",
+    "webminepool.com",
+    "jsecoin.com",
+    "ppoi.org",
+    "monerominer.rocks",
+    "miner.pr0gramm.com",
+    "deepminer.net",
+    "coinerra.com",
+    "inwemo.com",
+    "ad-miner.com",
+    "webmine.cz",
+    "browsermine.com",
+    "cryptonoter.com",
+    "cnhv.co",
+    "coin-have.com",
+    "minemytraffic.com",
+    "afminer.com",
+    "load.jsecoin.com",
+    "reasedoper.pw",
+    "mataharirama.xyz",
+    "listat.biz",
+    "lmodr.biz",
+    // PUPs / adware / browser hijackers
+    "installmac.com",
+    "mackeeper.com",
+    "zeobit.com",
+    "mysearchdial.com",
+    "conduit.com",
+    "babylon.com",
+    "asktoolbar.com",
+    "delta-search.com",
+    "sweet-page.com",
+    "mystartsearch.com",
+    "nationzoom.com",
+    "istartsurf.com",
+    "omiga-plus.com",
+    "trovi.com",
+    "searchult.com",
+    "snap.do",
+    "v9.com",
+    "22find.com",
+    "qvo6.com",
+    "portaldosites.com",
+    "opencandy.com",
+    "installcore.com",
+    "somoto.com",
+    "ironcore.com",
+    "mindspark.com",
+    "myway.com",
+    "funmoods.com",
+    "sweetim.com",
+    "incredibar.com",
+    "avgtoolbar.com",
+    "searchnu.com",
+    "searchqu.com",
+    "mixidj.com",
+    "clarosearch.com",
+    "istart123.com",
+    "oursurfing.com",
+    "mystart.com",
+    "driverupdate.net",
+    "driverwhiz.com",
+    "reimageplus.com",
+    "pcmechanic.com",
+    "systweak.com",
+    "regcleanpro.com",
+    "advancedsystemprotector.com",
+    "d3iz6lralvg77g.cloudfront.net",
+    // Known brand phishing & fake gift/crypto drainer domains
+    "steamcommunlty.com",
+    "steamcommunnity.com",
+    "steampowered-gift.xyz",
+    "steam-nitro.com",
+    "discord-nitro-free.xyz",
+    "dlscord.gift",
+    "discorcl.com",
+    "dlscord-app.com",
+    "discord-app.net",
+    "discordgift.site",
+    "paypa1-secure.com",
+    "paypal-verify-account.xyz",
+    "metamask-verify.xyz",
+    "metamask-wallet-sync.xyz",
+    "binance-airdrop.xyz",
+    "coinbase-verify.xyz",
+    "trustwallet-sync.xyz",
+    "free-robux-generator.xyz",
+    "download-manager-free.xyz",
+];
+
+pub const SCAMS_SUSPICIOUS_DOMAINS: &[&str] = &[
+    "scam-test.netpulse.local",
+    // Pop-unders, malvertising, redirectors & shady ad CDNs (including acscdn.com!)
+    "acscdn.com",
+    "acint.net",
+    "adcash.com",
+    "ufpcdn.com",
+    "onclkds.com",
+    "onclickalgo.com",
+    "onclickmax.com",
+    "onclicktop.com",
+    "onclickclear.com",
+    "onclickperformance.com",
+    "onclickprediction.com",
+    "onclicksuper.com",
+    "exosrv.com",
+    "exoclick.com",
+    "realsrv.com",
+    "tsyndicate.com",
+    "pemsrv.com",
+    "wpadmngr.com",
+    "magsrv.com",
+    "a.magsrv.com",
+    "s.magsrv.com",
+    "popads.net",
+    "c1.popads.net",
+    "c2.popads.net",
+    "popcash.net",
+    "cdn.popcash.net",
+    "propellerads.com",
+    "propellerclick.com",
+    "propu.sh",
+    "monetag.com",
+    "alwingulla.com",
+    "glimtors.net",
+    "deloplen.com",
+    "dolohen.com",
+    "pushame.com",
+    "pushwhy.com",
+    "notix.io",
+    "adsterra.com",
+    "highperformanceformat.com",
+    "topcreativeformat.com",
+    "effectivegatecpm.com",
+    "profitablegatecpm.com",
+    "highcpmgate.com",
+    "highcpmrevenuegate.com",
+    "pl19843951.highrevenuegate.com",
+    "hilltopads.net",
+    "hilltopads.com",
+    "clickadu.com",
+    "clickaine.com",
+    "admaven.com",
+    "d3al52d8cojds7.cloudfront.net",
+    "juicyads.com",
+    "poweredby.jads.co",
+    "trafficjunky.net",
+    "trafficjunky.com",
+    "trafficstars.com",
+    "trafficfactory.biz",
+    "trafficforce.com",
+    "ero-advertising.com",
+    "plugrush.com",
+    "galaksion.com",
+    "rollerads.com",
+    "mondiad.com",
+    "evadav.com",
+    "richpush.co",
+    "pushground.com",
+    "zeropark.com",
+    "zeroredirect1.com",
+    "zeroredirect2.com",
+    "mgid.com",
+    "jsc.mgid.com",
+    "servicer.mgid.com",
+    "revcontent.com",
+    "trends.revcontent.com",
+    "a-ads.com",
+    "coinzilla.com",
+    "bitmedia.io",
+    "cointraffic.io",
+    "adspyglass.com",
+    "a.adtng.com",
+    "adtng.com",
+    "bidgear.com",
+    "adskeeper.com",
+    "adskeeper.co.uk",
+    "bidvertiser.com",
+    "infolinks.com",
+    "chitika.net",
+    "viglink.com",
+    "skimresources.com",
+    "intellitxt.com",
+    "kontera.com",
+    "adreactor.com",
+    "adxpansion.com",
+    "traffichunt.com",
+    "clickadilla.com",
+    "popmyads.com",
+    "popunder.net",
+    "ad-maven.com",
+    "clkmon.com",
+    "clksite.com",
+    "clkrev.com",
+    "go2cloud.org",
+    "hasoffers.com",
+    "trk.track.com",
+    "voluumtrk.com",
+    "voluumtrk2.com",
+    "bemobtrk.com",
+    "redtrack.io",
+    "binom.org",
+    // IP Loggers & deceptive link trackers
+    "grabify.link",
+    "iplogger.org",
+    "iplogger.com",
+    "iplogger.ru",
+    "2no.co",
+    "yip.su",
+    "blasze.tk",
+    "ps3cfw.com",
+    "lovebird.guru",
+    "trulove.guru",
+    "dateing.club",
+    "otherhalf.life",
+    "shrekis.life",
+    "headshot.monster",
+    "gaming-at-my.best",
+    "progaming.monster",
+    "yourmy.monster",
+    "imageshare.best",
+    "screenshot.best",
+    "gamingfun.me",
+    "catsnthing.com",
+    "catsnthings.fun",
+    "curiouscat.club",
+    "joinmy.site",
+    "fortnitechat.site",
+    "fortnight.space",
+    "freegiftcards.co",
+    "stopify.co",
+    "leancoding.co",
+    "spottyfly.com",
+    "bmwforum.co",
+    "quickmessage.us",
+    "xn--sptify-1xa.com",
+    // Aggressive ad-gate shorteners / fake download traps
+    "adf.ly",
+    "atominik.com",
+    "ay.gy",
+    "j.gs",
+    "q.gs",
+    "bc.vc",
+    "ouo.io",
+    "ouo.press",
+    "shorte.st",
+    "sh.st",
+    "linkvertise.com",
+    "linkvertise.net",
+    "work.ink",
+    "loot-link.com",
+    "lootdest.org",
+    "lootlinks.co",
+    "direct-link.net",
+    "file-link.net",
+    "mboost.me",
+    "sub2unlock.com",
+    "sub2unlock.net",
+    "rekonise.com",
+    "boost.ink",
+    "shrinkme.io",
+    "exe.io",
+    "fc.lc",
+    "cuty.io",
+    "za.gl",
+    "gplinks.co",
+    "droplink.co",
+    "teraboxlink.com",
+];
+
+pub const TRACKER_DOMAINS: &[&str] = &[
+    "tracker-test.netpulse.local",
+    // User-reported & ubiquitous web analytics beacons!
+    "histats.com",
+    "s10.histats.com",
+    "s4.histats.com",
+    "cloudflareinsights.com",
+    "static.cloudflareinsights.com",
+    "google-analytics.com",
+    "ssl.google-analytics.com",
+    "www.google-analytics.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "statcounter.com",
+    "c.statcounter.com",
+    "mc.yandex.ru",
+    "metrika.yandex.ru",
+    "an.yandex.ru",
+    "counter.yadro.ru",
+    "top-fwz1.mail.ru",
+    "alexametrics.com",
+    "certify.alexametrics.com",
+    // Major Ad Networks & RTB exchanges
+    "doubleclick.net",
+    "g.doubleclick.net",
+    "ad.doubleclick.net",
+    "stats.g.doubleclick.net",
+    "googlesyndication.com",
+    "pagead2.googlesyndication.com",
+    "tpc.googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
+    "fundingchoicesmessages.google.com",
+    "amazon-adsystem.com",
+    "aax.amazon-adsystem.com",
+    "criteo.com",
+    "criteo.net",
+    "static.criteo.net",
+    "gum.criteo.com",
+    "rubiconproject.com",
+    "fastlane.rubiconproject.com",
+    "pubmatic.com",
+    "ads.pubmatic.com",
+    "openx.net",
+    "adnxs.com",
+    "ib.adnxs.com",
+    "adsrvr.org",
+    "match.adsrvr.org",
+    "casalemedia.com",
+    "htlb.casalemedia.com",
+    "smartadserver.com",
+    "advertising.com",
+    "outbrain.com",
+    "widgets.outbrain.com",
+    "taboola.com",
+    "cdn.taboola.com",
+    "trc.taboola.com",
+    "adroll.com",
+    "s.adroll.com",
+    "bidswitch.net",
+    "sharethrough.com",
+    "indexww.com",
+    "lijit.com",
+    "spotxchange.com",
+    "teads.tv",
+    "a.teads.tv",
+    "triplelift.com",
+    "3lift.com",
+    "yieldmo.com",
+    "zemanta.com",
+    "33across.com",
+    "gumgum.com",
+    "kargo.com",
+    "media.net",
+    "contextual.media.net",
+    "undertone.com",
+    "conversantmedia.com",
+    "dotomi.com",
+    "mathtag.com",
+    "rlcdn.com",
+    "tapad.com",
+    "agkn.com",
+    "pippio.com",
+    "id5-sync.com",
+    "liadm.com",
+    "crwdcntrl.net",
+    "eyeota.net",
+    "imrworldwide.com",
+    "moatads.com",
+    "doubleverify.com",
+    "adsafeprotected.com",
+    "integralads.com",
+    "comscore.com",
+    "scorecardresearch.com",
+    "sb.scorecardresearch.com",
+    "quantserve.com",
+    "pixel.quantserve.com",
+    "w55c.net",
+    "turn.com",
+    "contextweb.com",
+    "sonobi.com",
+    "sovrn.com",
+    "districtm.io",
+    "pub.network",
+    "snigelweb.com",
+    "nitropay.com",
+    "ezoic.net",
+    "mediavine.com",
+    "adthrive.com",
+    "raptive.com",
+    "freestar.com",
+    "playwire.com",
+    "venatusmedia.com",
+    "adform.net",
+    "track.adform.net",
+    "serving-sys.com",
+    "sizmek.com",
+    "flashtalking.com",
+    "innovid.com",
+    "springserve.com",
+    "connatix.com",
+    "primis.tech",
+    "anyclip.com",
+    "vidazoo.com",
+    "unruly.co",
+    "nativo.com",
+    "stackadapt.com",
+    "simpli.fi",
+    "ipredictive.com",
+    "yieldlove.com",
+    "richaudience.com",
+    "seedtag.com",
+    "rtbhouse.com",
+    "creativecdn.com",
+    // Social pixels & cross-site trackers
+    "pixel.facebook.com",
+    "an.facebook.com",
+    "ads-api.twitter.com",
+    "analytics.twitter.com",
+    "static.ads-twitter.com",
+    "analytics.tiktok.com",
+    "ads.tiktok.com",
+    "log-va.tiktokv.com",
+    "mon-va.tiktokv.com",
+    "analytics.s3.amazonaws.com",
+    "bat.bing.com",
+    "clarity.ms",
+    "c.clarity.ms",
+    "snap.licdn.com",
+    "px.ads.linkedin.com",
+    "tr.snapchat.com",
+    "sc-static.net",
+    "ct.pinterest.com",
+    "events.reddit.com",
+    "alb.reddit.com",
+    // OS & App Telemetry
+    "telemetry.microsoft.com",
+    "vortex.data.microsoft.com",
+    "settings-win.data.microsoft.com",
+    "watson.telemetry.microsoft.com",
+    "oca.telemetry.microsoft.com",
+    "browser.events.data.msn.com",
+    "events.data.microsoft.com",
+    "self.events.data.microsoft.com",
+    "pipe.aria.microsoft.com",
+    "telemetry.mozilla.org",
+    "incoming.telemetry.mozilla.org",
+    "metrics.icloud.com",
+    "metrics.apple.com",
+    "telemetry.nvidia.com",
+    "events.gfe.nvidia.com",
+    // Session replay, heatmaps, mobile attribution & behavioral analytics
+    "hotjar.com",
+    "static.hotjar.com",
+    "script.hotjar.com",
+    "fullstory.com",
+    "rs.fullstory.com",
+    "mixpanel.com",
+    "api.mixpanel.com",
+    "cdn.mxpnl.com",
+    "segment.io",
+    "api.segment.io",
+    "cdn.segment.com",
+    "amplitude.com",
+    "api.amplitude.com",
+    "api2.amplitude.com",
+    "appsflyer.com",
+    "adjust.com",
+    "branch.io",
+    "app.link",
+    "demdex.net",
+    "krxd.net",
+    "bluekai.com",
+    "exelator.com",
+    "omtrdc.net",
+    "2o7.net",
+    "adobedtm.com",
+    "assets.adobedtm.com",
+    "mouseflow.com",
+    "crazyegg.com",
+    "luckyorange.com",
+    "heapanalytics.com",
+    "kissmetrics.com",
+    "chartbeat.com",
+    "chartbeat.net",
+    "parsely.com",
+    "pingdom.net",
+    "rum-static.pingdom.net",
+    "logrocket.io",
+    "smartlook.com",
+    "inspectlet.com",
+    "optimizely.com",
+    "cdn.optimizely.com",
+    "vwo.com",
+    "dev.visualwebsiteoptimizer.com",
+    "bugsnag.com",
+    "newrelic.com",
+    "nr-data.net",
+    "bam.nr-data.net",
+    "js-agent.newrelic.com",
+    "browser.sentry-cdn.com",
+    "sentry.io",
+    "adcolony.com",
+    "unityads.unity3d.com",
+    "flurry.com",
+    "chartboost.com",
+    "vungle.com",
+    "applovin.com",
+    "mopub.com",
+    "inmobi.com",
+    "tapjoy.com",
+    "ironsrc.com",
+    "onesignal.com",
+    "cdn.onesignal.com",
+    "braze.com",
+    "clevertap.com",
+    "kochava.com",
+    "singular.net",
+    "tenjin.io",
+    "permutive.com",
+    "lotame.com",
+    "liveramp.com",
+    "narrative.io",
+    "zeotap.com",
+    "cxense.com",
+    "piano.io",
+    "tinypass.com",
+    "ensighten.com",
+    "tealiumiq.com",
+    "tiqcdn.com",
+];
+
+pub const ADULT_DOMAINS: &[&str] = &[
+    "adult-test.netpulse.local",
+    "pornhub.com",
+    "xvideos.com",
+    "xnxx.com",
+    "xhamster.com",
+    "redtube.com",
+    "youporn.com",
+    "tube8.com",
+    "spankbang.com",
+    "eporner.com",
+    "brazzers.com",
+    "chaturbate.com",
+    "stripchat.com",
+    "bongacams.com",
+    "livejasmin.com",
+    "cam4.com",
+    "onlyfans.com",
+    "rule34.xxx",
+    "nhentai.net",
+    "hanime.tv",
+    "xnxx.tv",
+    "xvideos2.com",
+    "tnaflix.com",
+    "beeg.com",
+    "motherless.com",
+    "heavy-r.com",
+    "efukt.com",
+    "camsoda.com",
+    "myfreecams.com",
+    "flirt4free.com",
+    "adultfriendfinder.com",
+    "bangbros.com",
+    "realitykings.com",
+    "naughtyamerica.com",
+    "mofos.com",
+    "fakehub.com",
+];
+
+pub fn blocklists_dir() -> Option<PathBuf> {
+    let dir = storage::data_dir()?.join("blocklists");
+    let _ = fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+/// Loads user-placed local offline blocklist files (`.txt`, `.list`, `.hosts`) from `blocklists/`.
+/// Safely skips symlinks, oversized files (>20MB), comments, and invalid domains.
+pub fn load_local_blocklists() -> (HashSet<String>, u32) {
+    let mut domains = HashSet::new();
+    let mut file_count = 0u32;
+
+    let Some(dir) = blocklists_dir() else {
+        return (domains, 0);
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (domains, 0);
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_allowed_blocklist_file(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SINGLE_FILE_BYTES {
+            continue;
+        }
+
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        file_count += 1;
+        let reader = BufReader::new(file);
+
+        for line in reader.lines().map_while(Result::ok) {
+            if domains.len() >= MAX_IMPORTED_DOMAINS {
+                break;
+            }
+            if let Some(dom) = parse_blocklist_line(&line) {
+                domains.insert(dom);
+            }
+        }
+        if domains.len() >= MAX_IMPORTED_DOMAINS {
+            break;
+        }
+    }
+
+    (domains, file_count)
+}
+
+fn is_allowed_blocklist_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt" | "list" | "hosts"
+    )
+}
+
+/// Parses hosts (`0.0.0.0 foo.com`), AdGuard (`||foo.com^`), or plain domain lines safely.
+fn parse_blocklist_line(raw: &str) -> Option<String> {
+    let line = raw.trim();
+    if line.is_empty()
+        || line.starts_with('#')
+        || line.starts_with('!')
+        || line.starts_with('[')
+        || line.starts_with("@@")
+    {
+        return None;
+    }
+
+    // Strip inline comments
+    let without_comment = line.split('#').next().unwrap_or("").trim();
+    if without_comment.is_empty() {
+        return None;
+    }
+
+    // AdGuard / EasyList domain rule: `||example.com^` or `||example.com^$third-party`
+    if let Some(rest) = without_comment.strip_prefix("||") {
+        let candidate = rest.split(['^', '/', '$', '*']).next().unwrap_or("").trim();
+        return validate_domain(candidate).ok();
+    }
+
+    // Hosts file format: `0.0.0.0 example.com` or `127.0.0.1 example.com`
+    let mut parts = without_comment.split_whitespace();
+    let first = parts.next()?;
+    if first == "0.0.0.0" || first == "127.0.0.1" || first == "::" || first == "::1" {
+        let second = parts.next()?;
+        return validate_domain(second).ok();
+    }
+
+    // Plain domain per line
+    if parts.next().is_none() {
+        return validate_domain(first).ok();
+    }
+
+    None
+}

@@ -1,18 +1,18 @@
 //! NetPulse Shield — 100% Offline Local DNS Sinkhole & Suspicious-Site Blocker with Exact Hit Counter.
 //!
-//! PRIVACY & SAFETY GUARANTEES (Hardened after v0.4.0 Audit):
-//! - 100% offline curated blocklists + custom user domains (zero phone-home or unsolicited downloads).
+//! PRIVACY & SAFETY GUARANTEES (v0.4.1):
+//! - 100% offline curated blocklists + local `.txt` blocklist files + custom user domains.
 //! - Explicitly OPT-IN (OFF by default). Requires Administrator/root to bind port 53 and set OS DNS.
 //! - Dual-stack IPv4 (`127.0.0.1:53`) + IPv6 (`[::1]:53`) sinkhole so IPv6 ISPs cannot bypass Shield.
-//! - Binds port 53 BEFORE modifying OS DNS, persists DNS backup to disk first, keeps an uncontended
-//!   backup mutex for guaranteed exit restoration, restores DNS BEFORE stopping the listener,
-//!   preserves Linux `/etc/resolv.conf` symlinks (`systemd-resolved`), and flags unrecovered backups.
-//! - 4096-byte EDNS0 UDP buffers, connected upstream socket + TXID validation (anti-spoofing),
-//!   bounded `domain_hits` (500 cap), and 5s debounced background disk flushes.
+//! - Responds `NXDOMAIN` to Mozilla/RFC DoH canary `use-application-dns.net` so compatible browsers
+//!   respect NetPulse's local DNS policy automatically.
+//! - Live DNS query feed (Allowed + Blocked) so users can verify traffic & block any domain in 1 click.
+//! - Binds port 53 BEFORE modifying OS DNS, persists DNS backup first, uncontended exit restore mutex,
+//!   restores DNS BEFORE stopping listener, preserves Linux `/etc/resolv.conf` symlinks, 4096B EDNS0.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,236 +20,27 @@ use tauri::{AppHandle, Emitter};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 
+use crate::collectors::blocklist_data::{
+    self, ADULT_DOMAINS, MALWARE_PHISHING_DOMAINS, SCAMS_SUSPICIOUS_DOMAINS, TRACKER_DOMAINS,
+};
 use crate::collectors::storage::{self, DnsBackup, PersistedShieldState};
 use crate::models::{
     PolicyResult, ShieldBlockEvent, ShieldCategories, ShieldCategoryCounts, ShieldDomainCount,
-    ShieldStatus,
+    ShieldQueryEvent, ShieldStatus,
 };
 
 const SHIELD_LISTEN_V4: &str = "127.0.0.1:53";
 const SHIELD_LISTEN_V6: &str = "[::1]:53";
 const MAX_RECENT_EVENTS: usize = 200;
+const MAX_RECENT_QUERIES: usize = 80;
 const MAX_DOMAIN_HITS_ENTRIES: usize = 500;
 const MAX_CONCURRENT_UPSTREAM: usize = 64;
 const DNS_BUF_SIZE: usize = 4096;
 
+/// Official browser canary domain signaling local DNS filtering (returns NXDOMAIN to disable DoH auto-upgrade).
+const DOH_CANARY_DOMAIN: &str = "use-application-dns.net";
+
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-// Curated 100% offline blocklists
-const MALWARE_PHISHING_DOMAINS: &[&str] = &[
-    "malware-test.netpulse.local",
-    "phishing-test.netpulse.local",
-    "coinhive.com",
-    "coin-hive.com",
-    "authedmine.com",
-    "cryptoloot.pro",
-    "crypto-loot.com",
-    "minero.cc",
-    "webminepool.com",
-    "jsecoin.com",
-    "ppoi.org",
-    "monerominer.rocks",
-    "miner.pr0gramm.com",
-    "deepminer.net",
-    "coinerra.com",
-    "kisshentai.net",
-    "inwemo.com",
-    "ad-miner.com",
-    "webmine.cz",
-    "browsermine.com",
-    "cryptonoter.com",
-    "lmodr.biz",
-    "mataharirama.xyz",
-    "listat.biz",
-    "d3iz6lralvg77g.cloudfront.net",
-    "installmac.com",
-    "mackeeper.com",
-    "zeobit.com",
-    "mysearchdial.com",
-    "conduit.com",
-    "babylon.com",
-    "asktoolbar.com",
-    "delta-search.com",
-    "sweet-page.com",
-    "mystartsearch.com",
-    "nationzoom.com",
-    "istartsurf.com",
-    "omiga-plus.com",
-    "trovi.com",
-    "searchult.com",
-    "snap.do",
-    "v9.com",
-    "22find.com",
-    "qvo6.com",
-    "portaldosites.com",
-];
-
-const SCAMS_SUSPICIOUS_DOMAINS: &[&str] = &[
-    "scam-test.netpulse.local",
-    "grabify.link",
-    "iplogger.org",
-    "iplogger.com",
-    "iplogger.ru",
-    "2no.co",
-    "yip.su",
-    "blasze.tk",
-    "ps3cfw.com",
-    "lovebird.guru",
-    "trulove.guru",
-    "dateing.club",
-    "otherhalf.life",
-    "shrekis.life",
-    "headshot.monster",
-    "gaming-at-my.best",
-    "progaming.monster",
-    "yourmy.monster",
-    "imageshare.best",
-    "screenshot.best",
-    "gamingfun.me",
-    "catsnthing.com",
-    "catsnthings.fun",
-    "curiouscat.club",
-    "joinmy.site",
-    "fortnitechat.site",
-    "fortnight.space",
-    "freegiftcards.co",
-    "stopify.co",
-    "leancoding.co",
-    "popads.net",
-    "popcash.net",
-    "propellerads.com",
-    "adcash.com",
-    "adsterra.com",
-    "hilltopads.net",
-    "clickadu.com",
-    "exoclick.com",
-    "juicyads.com",
-    "trafficjunky.net",
-    "trafficstars.com",
-    "mgid.com",
-    "revcontent.com",
-    "zeroredirect1.com",
-    "pushame.com",
-    "notix.io",
-    "adf.ly",
-    "bc.vc",
-    "ouo.io",
-    "ouo.press",
-    "shorte.st",
-    "sh.st",
-    "linkvertise.com",
-    "work.ink",
-    "loot-link.com",
-    "lootdest.org",
-    "direct-link.net",
-    "file-link.net",
-    "mboost.me",
-    "sub2unlock.com",
-    "rekonise.com",
-    "boost.ink",
-    "download-manager-free.xyz",
-    "free-robux-generator.xyz",
-    "steamcommunlty.com",
-    "steamcommunnity.com",
-    "steampowered-gift.xyz",
-    "discord-nitro-free.xyz",
-    "dlscord.gift",
-    "discorcl.com",
-    "paypa1-secure.com",
-    "metamask-verify.xyz",
-    "binance-airdrop.xyz",
-];
-
-const TRACKER_DOMAINS: &[&str] = &[
-    "tracker-test.netpulse.local",
-    "doubleclick.net",
-    "googlesyndication.com",
-    "googleadservices.com",
-    "adservice.google.com",
-    "pagead2.googlesyndication.com",
-    "tpc.googlesyndication.com",
-    "pixel.facebook.com",
-    "an.facebook.com",
-    "ads-api.twitter.com",
-    "analytics.twitter.com",
-    "analytics.tiktok.com",
-    "ads.tiktok.com",
-    "log-va.tiktokv.com",
-    "bat.bing.com",
-    "telemetry.microsoft.com",
-    "vortex.data.microsoft.com",
-    "settings-win.data.microsoft.com",
-    "watson.telemetry.microsoft.com",
-    "oca.telemetry.microsoft.com",
-    "scorecardresearch.com",
-    "quantserve.com",
-    "outbrain.com",
-    "taboola.com",
-    "criteo.com",
-    "criteo.net",
-    "rubiconproject.com",
-    "pubmatic.com",
-    "openx.net",
-    "adnxs.com",
-    "hotjar.com",
-    "fullstory.com",
-    "mixpanel.com",
-    "segment.io",
-    "api.segment.io",
-    "amplitude.com",
-    "appsflyer.com",
-    "adjust.com",
-    "branch.io",
-    "demdex.net",
-    "krxd.net",
-    "bluekai.com",
-    "exelator.com",
-    "adsrvr.org",
-    "casalemedia.com",
-    "smartadserver.com",
-    "amazon-adsystem.com",
-    "advertising.com",
-    "adcolony.com",
-    "unityads.unity3d.com",
-    "flurry.com",
-    "chartboost.com",
-    "vungle.com",
-    "applovin.com",
-    "mopub.com",
-    "inmobi.com",
-    "tapjoy.com",
-    "ironsrc.com",
-    "bugsnag.com",
-    "newrelic.com",
-    "nr-data.net",
-    "clarity.ms",
-    "mouseflow.com",
-    "crazyegg.com",
-    "luckyorange.com",
-];
-
-const ADULT_DOMAINS: &[&str] = &[
-    "adult-test.netpulse.local",
-    "pornhub.com",
-    "xvideos.com",
-    "xnxx.com",
-    "xhamster.com",
-    "redtube.com",
-    "youporn.com",
-    "tube8.com",
-    "spankbang.com",
-    "eporner.com",
-    "brazzers.com",
-    "chaturbate.com",
-    "stripchat.com",
-    "bongacams.com",
-    "livejasmin.com",
-    "cam4.com",
-    "onlyfans.com",
-    "rule34.xxx",
-    "nhentai.net",
-    "hanime.tv",
-];
 
 const PHISHING_BRAND_TOKENS: &[&str] = &[
     "paypal",
@@ -385,11 +176,12 @@ fn ends_with_domain(host: &str, suffix: &str) -> bool {
         && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
 }
 
-/// Matches domain or any parent suffix against active categories + custom set + phishing lookalike heuristic.
+/// Matches domain or any parent suffix against custom, local `.txt` imported, bundled categories, and phishing heuristic.
 pub fn match_domain_category(
     domain_lower: &str,
     categories: &ShieldCategories,
     custom_domains: &HashSet<String>,
+    imported_domains: &HashSet<String>,
 ) -> Option<&'static str> {
     let clean = domain_lower.trim_end_matches('.');
     if clean.is_empty() {
@@ -401,6 +193,9 @@ pub fn match_domain_category(
     loop {
         if custom_domains.contains(candidate) {
             return Some("custom");
+        }
+        if imported_domains.contains(candidate) {
+            return Some("imported");
         }
         if categories.malware_phishing && lists.malware.contains(candidate) {
             return Some("malware_phishing");
@@ -423,7 +218,6 @@ pub fn match_domain_category(
         }
     }
 
-    // Zero-allocation heuristic: check high-abuse TLD first, then phishing brand tokens
     if categories.scams_suspicious
         && HIGH_ABUSE_TLDS.iter().any(|tld| clean.ends_with(tld))
         && PHISHING_BRAND_TOKENS.iter().any(|tok| clean.contains(tok))
@@ -440,20 +234,24 @@ pub fn match_domain_category(
 /// Passive helper used by TelemetryEngine to flag suspicious reverse-DNS hostnames even when DNS Shield is OFF.
 pub fn is_hostname_suspicious_passive(hostname: &str) -> bool {
     static EMPTY: OnceLock<HashSet<String>> = OnceLock::new();
+    let empty = EMPTY.get_or_init(HashSet::new);
     let defaults = ShieldCategories {
         malware_phishing: true,
         scams_suspicious: true,
         trackers: false,
         adult: false,
     };
-    match_domain_category(&hostname.to_lowercase(), &defaults, EMPTY.get_or_init(HashSet::new))
-        .is_some()
+    match_domain_category(&hostname.to_lowercase(), &defaults, empty, empty).is_some()
 }
 
-/// Runtime manager for NetPulse Shield (persisted state + uncontended backup lock + live UDP DNS servers).
+/// Runtime manager for NetPulse Shield (persisted state + imported `.txt` lists + live query feed + UDP DNS servers).
 pub struct ShieldManager {
     pub state: RwLock<PersistedShieldState>,
     custom_set: RwLock<HashSet<String>>,
+    imported_set: RwLock<HashSet<String>>,
+    imported_file_count: AtomicU32,
+    recent_queries: RwLock<VecDeque<ShieldQueryEvent>>,
+    total_queries_seen: AtomicU64,
     runtime: Mutex<Option<ShieldRuntime>>,
     toggle_lock: Mutex<()>,
     /// Dedicated uncontended mutex ONLY for exit/crash DNS restoration (never touched by packet hot path!).
@@ -472,9 +270,6 @@ impl ShieldManager {
     pub fn new_with_crash_recovery() -> Self {
         let mut persisted = storage::load_shield_state();
 
-        // CRASH RECOVERY: if a previous session exited abruptly while DNS was pointed to loopback,
-        // attempt to restore the user's original OS DNS immediately. If unprivileged, keep saved_dns_backup
-        // so `recoveryPending` alerts the user in the UI!
         if let Some(backup) = persisted.saved_dns_backup.clone() {
             if restore_os_dns_blocking(&backup).is_ok() {
                 persisted.saved_dns_backup = None;
@@ -484,10 +279,15 @@ impl ShieldManager {
 
         let custom_set: HashSet<String> = persisted.custom_domains.iter().cloned().collect();
         let initial_exit_backup = persisted.saved_dns_backup.clone();
+        let (imported_set, file_count) = blocklist_data::load_local_blocklists();
 
         Self {
             state: RwLock::new(persisted),
             custom_set: RwLock::new(custom_set),
+            imported_set: RwLock::new(imported_set),
+            imported_file_count: AtomicU32::new(file_count),
+            recent_queries: RwLock::new(VecDeque::with_capacity(MAX_RECENT_QUERIES)),
+            total_queries_seen: AtomicU64::new(0),
             runtime: Mutex::new(None),
             toggle_lock: Mutex::new(()),
             exit_backup: StdMutex::new(initial_exit_backup),
@@ -506,6 +306,14 @@ impl ShieldManager {
             .map(|r| r.upstream_dns.clone())
             .unwrap_or_else(|| "Sistema (auto)".to_string());
 
+        let imported_domain_count = self.imported_set.read().await.len() as u32;
+        let imported_file_count = self.imported_file_count.load(Ordering::Relaxed);
+        let recent_queries: Vec<ShieldQueryEvent> =
+            self.recent_queries.read().await.iter().cloned().collect();
+        let blocklists_dir = blocklist_data::blocklists_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "%APPDATA%\\NetPulse\\blocklists".to_string());
+
         let mut top_domains: Vec<ShieldDomainCount> = st
             .domain_hits
             .iter()
@@ -520,7 +328,7 @@ impl ShieldManager {
 
         let effective_msg = if recovery_pending {
             Some(
-                "Se detectó un respaldo DNS pendiente de una sesión anterior. Ejecuta NetPulse como Administrador/sudo y pulsa Desactivar para restaurar tu DNS original."
+                "Se detectó un respaldo DNS pendiente de una sesión anterior. Ejecuta NetPulse como Administrador/sudo y pulsa Restaurar DNS."
                     .to_string(),
             )
         } else {
@@ -541,11 +349,51 @@ impl ShieldManager {
             categories: st.categories.clone(),
             custom_domains: st.custom_domains.clone(),
             bundled_domain_count: bundled_domain_count(),
+            imported_domain_count,
+            imported_file_count,
+            blocklists_dir,
+            total_queries_seen: self.total_queries_seen.load(Ordering::Relaxed),
             total_blocked: st.total_blocked,
             category_counts: st.category_counts.clone(),
             top_blocked_domains: top_domains,
             recent_events: st.recent_events.clone(),
+            recent_queries,
             message: effective_msg,
+        }
+    }
+
+    pub async fn reload_local_blocklists(&self) -> PolicyResult {
+        let Ok((domains, files)) =
+            tokio::task::spawn_blocking(blocklist_data::load_local_blocklists).await
+        else {
+            return PolicyResult {
+                success: false,
+                message: "Error interno al leer la carpeta local de blocklists.".to_string(),
+            };
+        };
+
+        let count = domains.len();
+        {
+            let mut set = self.imported_set.write().await;
+            *set = domains;
+        }
+        self.imported_file_count.store(files, Ordering::Relaxed);
+
+        if self.runtime.lock().await.is_some() {
+            let _ = tokio::task::spawn_blocking(flush_os_dns_cache_best_effort).await;
+        }
+
+        PolicyResult {
+            success: true,
+            message: if files == 0 {
+                "No se encontraron archivos .txt/.hosts en la carpeta local blocklists/."
+                    .to_string()
+            } else {
+                format!(
+                    "Listas locales recargadas: {} dominios válidos desde {} archivo(s).",
+                    count, files
+                )
+            },
         }
     }
 
@@ -575,7 +423,6 @@ impl ShieldManager {
             };
         }
 
-        // Step 1: Detect original OS DNS (IPv4 + IPv6) & real upstream BEFORE changing anything
         let mut backup = match tokio::task::spawn_blocking(detect_os_dns_backup).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
@@ -592,7 +439,6 @@ impl ShieldManager {
             }
         };
 
-        // Step 2: Bind UDP 127.0.0.1:53 FIRST (if port 53 is busy, OS DNS is NEVER modified!)
         let socket_v4 = match UdpSocket::bind(SHIELD_LISTEN_V4).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
@@ -606,12 +452,10 @@ impl ShieldManager {
             }
         };
 
-        // Best-effort IPv6 loopback bind ([::1]:53) to prevent dual-stack IPv6 DNS bypass!
         let socket_v6 = UdpSocket::bind(SHIELD_LISTEN_V6).await.ok().map(Arc::new);
         let ipv6_bound = socket_v6.is_some();
         backup.windows_v6_switched = ipv6_bound;
 
-        // Step 3: Save DNS backup to disk AND uncontended exit mutex BEFORE modifying OS DNS!
         {
             let mut st = self.state.write().await;
             st.saved_dns_backup = Some(backup.clone());
@@ -627,7 +471,6 @@ impl ShieldManager {
             *eb = Some(backup.clone());
         }
 
-        // Step 4: Switch OS DNS to 127.0.0.1 (+ ::1 if bound on Windows)
         let backup_clone = backup.clone();
         let switch_res = tokio::task::spawn_blocking(move || set_os_dns_to_loopback(&backup_clone))
             .await
@@ -647,13 +490,11 @@ impl ShieldManager {
             };
         }
 
-        // Step 5: Launch async DNS Sinkhole UDP loop(s) + 5s debounced persistence flusher
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let upstream_dns = backup.upstream_dns.clone();
         let upstream_ip: Ipv4Addr = match upstream_dns.parse::<Ipv4Addr>() {
             Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
             _ => {
-                // Should never happen because detect_os_dns_backup validates upstream
                 let _ = restore_os_dns_blocking(&backup);
                 return PolicyResult {
                     success: false,
@@ -707,7 +548,6 @@ impl ShieldManager {
     }
 
     async fn disable_inner(&self) -> PolicyResult {
-        // Restore OS DNS FIRST while the local sinkhole is still answering queries (zero DNS blackout!)
         let rt_opt = self.runtime.lock().await.take();
         let (shutdown_tx_opt, backup_opt) = if let Some(rt) = rt_opt {
             (Some(rt.shutdown_tx), Some(rt.active_backup))
@@ -766,7 +606,6 @@ impl ShieldManager {
             .and_then(|mut guard| guard.take())
             .or_else(|| storage::load_shield_state().saved_dns_backup);
 
-        // Restore OS DNS BEFORE stopping the UDP socket so in-flight lookups succeed smoothly
         if let Some(ref b) = backup {
             if restore_os_dns_blocking(b).is_ok() {
                 let mut persisted = storage::load_shield_state();
@@ -790,7 +629,11 @@ impl ShieldManager {
         };
         tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot))
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+        if self.runtime.lock().await.is_some() {
+            let _ = tokio::task::spawn_blocking(flush_os_dns_cache_best_effort).await;
+        }
+        Ok(())
     }
 
     pub async fn add_custom_domain(&self, raw: &str) -> Result<String, String> {
@@ -798,8 +641,8 @@ impl ShieldManager {
         let snapshot = {
             let mut st = self.state.write().await;
             if !st.custom_domains.contains(&domain) {
-                if st.custom_domains.len() >= 1000 {
-                    return Err("Límite máximo de 1000 dominios personalizados alcanzado.".to_string());
+                if st.custom_domains.len() >= 2000 {
+                    return Err("Límite máximo de 2000 dominios personalizados alcanzado.".to_string());
                 }
                 st.custom_domains.push(domain.clone());
                 st.custom_domains.sort();
@@ -810,6 +653,11 @@ impl ShieldManager {
         tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot))
             .await
             .map_err(|e| e.to_string())??;
+
+        // Flush OS DNS cache so Chrome/Windows drops any cached IP for the newly blocked domain immediately!
+        if self.runtime.lock().await.is_some() {
+            let _ = tokio::task::spawn_blocking(flush_os_dns_cache_best_effort).await;
+        }
         Ok(domain)
     }
 
@@ -823,7 +671,11 @@ impl ShieldManager {
         self.custom_set.write().await.remove(&target);
         tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot))
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+        if self.runtime.lock().await.is_some() {
+            let _ = tokio::task::spawn_blocking(flush_os_dns_cache_best_effort).await;
+        }
+        Ok(())
     }
 
     pub async fn reset_stats(&self) -> Result<(), String> {
@@ -835,13 +687,14 @@ impl ShieldManager {
             st.recent_events.clear();
             st.clone()
         };
+        self.recent_queries.write().await.clear();
+        self.total_queries_seen.store(0, Ordering::Relaxed);
         self.dirty_stats.store(false, Ordering::Relaxed);
         tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot))
             .await
             .map_err(|e| e.to_string())?
     }
 
-    /// Sends a real test DNS query matching an active category (or custom domain) to `127.0.0.1:53`!
     pub async fn test_shield_block(&self) -> PolicyResult {
         if self.runtime.lock().await.is_none() {
             return PolicyResult {
@@ -912,6 +765,33 @@ impl ShieldManager {
         }
     }
 
+    async fn record_query_feed(
+        &self,
+        domain: &str,
+        query_type: &str,
+        blocked: bool,
+        category: Option<&str>,
+    ) {
+        let now = crate::commands::now_ms();
+        let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.total_queries_seen.fetch_add(1, Ordering::Relaxed);
+
+        let q_event = ShieldQueryEvent {
+            id: format!("sq-{}-{}", now, seq),
+            timestamp_ms: now,
+            domain: domain.to_string(),
+            query_type: query_type.to_string(),
+            blocked,
+            category: category.map(|c| c.to_string()),
+        };
+
+        let mut feed = self.recent_queries.write().await;
+        feed.push_front(q_event);
+        while feed.len() > MAX_RECENT_QUERIES {
+            feed.pop_back();
+        }
+    }
+
     async fn record_blocked_hit(&self, domain: &str, category: &str, query_type: &str) {
         let now = crate::commands::now_ms();
         let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -938,10 +818,12 @@ impl ShieldManager {
                 st.category_counts.trackers = st.category_counts.trackers.saturating_add(1)
             }
             "adult" => st.category_counts.adult = st.category_counts.adult.saturating_add(1),
+            "imported" => {
+                st.category_counts.imported = st.category_counts.imported.saturating_add(1)
+            }
             _ => st.category_counts.custom = st.category_counts.custom.saturating_add(1),
         }
 
-        // Bound `domain_hits` map to MAX_DOMAIN_HITS_ENTRIES to prevent unbounded memory growth
         if !st.domain_hits.contains_key(domain) && st.domain_hits.len() >= MAX_DOMAIN_HITS_ENTRIES {
             if let Some(victim_key) = st
                 .domain_hits
@@ -963,7 +845,6 @@ impl ShieldManager {
             st.recent_events.truncate(MAX_RECENT_EVENTS);
         }
 
-        // Mark dirty for 5s debounced background persistence (zero sync disk I/O in hot packet loop!)
         self.dirty_stats.store(true, Ordering::Relaxed);
     }
 
@@ -1018,28 +899,34 @@ async fn run_dns_sinkhole_loop(
                 let Ok((len, peer)) = recv_res else {
                     continue;
                 };
-                if len < 12 {
-                    continue;
-                }
-                // Drop incoming DNS responses (QR=1) so we never reflect/forward spoofed replies
-                if (buf[2] & 0x80) != 0 {
+                if len < 12 || (buf[2] & 0x80) != 0 {
                     continue;
                 }
                 let packet = buf[..len].to_vec();
 
                 if let Some(q) = parse_dns_question(&packet) {
+                    // Anti-DoH browser canary: return NXDOMAIN so Firefox/compliant browsers use NetPulse DNS
+                    if q.domain == DOH_CANARY_DOMAIN {
+                        let reply = build_nxdomain_reply(&packet, q.question_end);
+                        let _ = socket.send_to(&reply, peer).await;
+                        continue;
+                    }
+
                     let matched_cat = {
                         let st = manager.state.read().await;
                         let custom = manager.custom_set.read().await;
-                        match_domain_category(&q.domain, &st.categories, &custom)
+                        let imported = manager.imported_set.read().await;
+                        match_domain_category(&q.domain, &st.categories, &custom, &imported)
                     };
+                    let qtype_str = qtype_label(q.qtype);
 
                     if let Some(cat) = matched_cat {
                         let reply = build_sinkhole_reply(&packet, q.question_end, q.qtype);
                         let _ = socket.send_to(&reply, peer).await;
 
+                        manager.record_blocked_hit(&q.domain, cat, qtype_str).await;
                         manager
-                            .record_blocked_hit(&q.domain, cat, qtype_label(q.qtype))
+                            .record_query_feed(&q.domain, qtype_str, true, Some(cat))
                             .await;
                         if last_ui_emit.elapsed() >= Duration::from_millis(250) {
                             last_ui_emit = Instant::now();
@@ -1050,6 +937,19 @@ async fn run_dns_sinkhole_loop(
                             pending_ui_emit = true;
                         }
                         continue;
+                    }
+
+                    // Record allowed query into live feed so user can verify Chrome/browser DNS & block in 1 click
+                    manager
+                        .record_query_feed(&q.domain, qtype_str, false, None)
+                        .await;
+                    if last_ui_emit.elapsed() >= Duration::from_millis(400) {
+                        last_ui_emit = Instant::now();
+                        pending_ui_emit = false;
+                        let snapshot_status = manager.status(None).await;
+                        let _ = app_handle.emit("netpulse://shield-status", &snapshot_status);
+                    } else {
+                        pending_ui_emit = true;
                     }
                 }
 
@@ -1072,7 +972,6 @@ async fn run_dns_sinkhole_loop(
                             )
                             .await
                             {
-                                // Validate DNS response header & matching Transaction ID (anti-spoofing)
                                 if n >= 12
                                     && up_buf[0] == txid[0]
                                     && up_buf[1] == txid[1]
@@ -1099,7 +998,6 @@ fn parse_dns_question(pkt: &[u8]) -> Option<ParsedDnsQuestion> {
     if pkt.len() < 12 {
         return None;
     }
-    // Must be a standard query (QR == 0, OPCODE == 0) with at least 1 question
     if (pkt[2] & 0x80) != 0 || (pkt[2] & 0x78) != 0 {
         return None;
     }
@@ -1158,6 +1056,21 @@ fn qtype_label(qtype: u16) -> &'static str {
     }
 }
 
+fn build_nxdomain_reply(req: &[u8], question_end: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(question_end);
+    out.push(req[0]);
+    out.push(req[1]);
+    let rd = req[2] & 0x01;
+    out.push(0x84 | rd);
+    out.push(0x83); // RA=1, RCODE=3 (NXDOMAIN)
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&req[12..question_end]);
+    out
+}
+
 fn build_sinkhole_reply(req: &[u8], question_end: usize, qtype: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(question_end + 32);
     out.push(req[0]);
@@ -1195,12 +1108,12 @@ fn build_sinkhole_reply(req: &[u8], question_end: usize, qtype: u16) -> Vec<u8> 
 
 fn build_test_dns_query(domain: &str) -> Vec<u8> {
     let mut pkt = vec![
-        0x4E, 0x50, // TXID "NP"
-        0x01, 0x00, // Standard recursive query
-        0x00, 0x01, // QDCOUNT = 1
-        0x00, 0x00, // ANCOUNT = 0
-        0x00, 0x00, // NSCOUNT = 0
-        0x00, 0x00, // ARCOUNT = 0
+        0x4E, 0x50,
+        0x01, 0x00,
+        0x00, 0x01,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
     ];
     for label in domain.split('.') {
         pkt.push(label.len() as u8);
@@ -1213,8 +1126,27 @@ fn build_test_dns_query(domain: &str) -> Vec<u8> {
 }
 
 // ============================================================================
-// Platform OS DNS Detection, Switching & Restoration
+// Platform OS DNS Detection, Switching, Cache Flush & Restoration
 // ============================================================================
+
+fn flush_os_dns_cache_best_effort() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let ipconfig = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("ipconfig.exe");
+        if ipconfig.is_file() {
+            let _ = Command::new(ipconfig)
+                .arg("/flushdns")
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 fn trusted_powershell_path() -> Result<std::path::PathBuf, String> {
@@ -1322,7 +1254,6 @@ if ($adapter -and $adapter.InterfaceGuid) {
         .map(|ip| ip.to_string())
         .collect();
 
-    // Never silently leak to a hardcoded third-party DNS! Use existing adapter DNS or local router gateway.
     let upstream = valid_v4
         .first()
         .cloned()
@@ -1364,8 +1295,6 @@ fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<(), String> {
         .ok_or_else(|| "Falta el índice de interfaz de Windows.".to_string())?;
     let ps = trusted_powershell_path()?;
 
-    // Strictly integer InterfaceIndex -> zero injection surface!
-    // Also redirect IPv6 DNS to ::1 when [::1]:53 is bound so dual-stack networks cannot bypass Shield!
     let script = if backup.windows_v6_switched {
         format!(
             "Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @('127.0.0.1','::1'); Clear-DnsClientCache",
@@ -1426,7 +1355,6 @@ fn restore_os_dns_blocking(backup: &DnsBackup) -> Result<(), String> {
         .map(|ip| format!("'{}'", ip))
         .collect();
 
-    // First reset all server addresses cleanly, then re-apply any original static IPv4/IPv6 servers
     let mut combined_static: Vec<String> = Vec::new();
     if !backup.windows_was_dhcp {
         combined_static.extend(validated_v4);
@@ -1501,7 +1429,6 @@ fn detect_os_dns_backup() -> Result<DnsBackup, String> {
     let original = std::fs::read_to_string("/etc/resolv.conf")
         .map_err(|e| format!("No se pudo leer /etc/resolv.conf: {}", e))?;
 
-    // Check /etc/resolv.conf first, then systemd-resolved upstream file, then local gateway (no hardcoded 1.1.1.1!)
     let upstream_dns = extract_non_loopback_nameserver(&original)
         .or_else(|| {
             std::fs::read_to_string("/run/systemd/resolve/resolv.conf")
@@ -1543,7 +1470,6 @@ fn detect_os_dns_backup() -> Result<DnsBackup, String> {
 fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
-    // Preserve symlink target (e.g. /run/systemd/resolve/stub-resolv.conf) by unlinking /etc/resolv.conf first!
     if backup.linux_resolv_symlink_target.is_some() {
         let _ = std::fs::remove_file("/etc/resolv.conf");
     }

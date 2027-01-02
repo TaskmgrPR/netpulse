@@ -1,9 +1,13 @@
 import React, { useState } from "react";
 import {
   Activity,
+  Ban,
   FlaskConical,
+  FolderOpen,
+  Info,
   Lock,
   Plus,
+  RefreshCw,
   RotateCcw,
   Shield,
   ShieldAlert,
@@ -17,10 +21,12 @@ import { formatClockTime } from "../utils/format";
 interface ShieldViewProps {
   status: ShieldStatus | null;
   toggling: boolean;
+  reloadingLists: boolean;
   onToggleEnabled: (enabled: boolean) => void;
   onUpdateCategories: (categories: ShieldCategories) => void;
   onAddCustomDomain: (domain: string) => Promise<void>;
   onRemoveCustomDomain: (domain: string) => Promise<void>;
+  onReloadBlocklists: () => void;
   onResetStats: () => void;
   onTestBlock: () => void;
 }
@@ -35,21 +41,21 @@ const CATEGORY_META: Array<{
   {
     key: "malwarePhishing",
     label: "Malware, Criptomineros & Phishing",
-    desc: "Bloquea mineros web, instaladores maliciosos y dominios de suplantación.",
+    desc: "Bloquea mineros web, instaladores PUP/adware y dominios de suplantación.",
     tone: "text-rose-300",
     countKey: "malwarePhishing",
   },
   {
     key: "scamsSuspicious",
-    label: "Páginas Raras, Estafas & IP Loggers",
-    desc: "Bloquea IP loggers (Grabify/IPLogger), pop-unders, malvertising y sitios falsos.",
+    label: "Páginas Raras, Pop-Unders & IP Loggers",
+    desc: "Bloquea acscdn/exosrv/popads, IP loggers (Grabify/IPLogger), malvertising y sitios falsos.",
     tone: "text-amber-300",
     countKey: "scamsSuspicious",
   },
   {
     key: "trackers",
-    label: "Trackers, Anuncios & Telemetría",
-    desc: "Corta rastreadores publicitarios, píxeles y servidores de telemetría invasiva.",
+    label: "Trackers, Analítica & Telemetría",
+    desc: "Corta histats, cloudflareinsights, google-analytics, doubleclick, píxeles y telemetría.",
     tone: "text-cyan-300",
     countKey: "trackers",
   },
@@ -62,7 +68,7 @@ const CATEGORY_META: Array<{
   },
 ];
 
-function categoryBadge(cat: string): { label: string; cls: string } {
+function categoryBadge(cat?: string): { label: string; cls: string } {
   switch (cat) {
     case "malware_phishing":
       return {
@@ -84,6 +90,11 @@ function categoryBadge(cat: string): { label: string; cls: string } {
         label: "Adulto",
         cls: "bg-purple-500/20 text-purple-300 border-purple-500/30",
       };
+    case "imported":
+      return {
+        label: "Lista .txt",
+        cls: "bg-emerald-500/20 text-emerald-300 border-emerald-500/30",
+      };
     default:
       return {
         label: "Personalizado",
@@ -95,15 +106,18 @@ function categoryBadge(cat: string): { label: string; cls: string } {
 export const ShieldView: React.FC<ShieldViewProps> = ({
   status,
   toggling,
+  reloadingLists,
   onToggleEnabled,
   onUpdateCategories,
   onAddCustomDomain,
   onRemoveCustomDomain,
+  onReloadBlocklists,
   onResetStats,
   onTestBlock,
 }) => {
   const [newDomain, setNewDomain] = useState("");
   const [submittingDomain, setSubmittingDomain] = useState(false);
+  const [feedFilter, setFeedFilter] = useState<"all" | "blocked" | "allowed">("all");
 
   if (!status) {
     return (
@@ -112,6 +126,15 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
       </div>
     );
   }
+
+  const totalLoadedDomains =
+    status.bundledDomainCount + status.importedDomainCount + status.customDomains.length;
+
+  const filteredQueries = status.recentQueries.filter((q) => {
+    if (feedFilter === "blocked") return q.blocked;
+    if (feedFilter === "allowed") return !q.blocked;
+    return true;
+  });
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -187,17 +210,18 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1 max-w-2xl">
-                Filtra páginas sospechosas, estafas, IP loggers y trackers 100% offline usando un
-                sinkhole DNS local en Rust. Cuenta cada intento bloqueado en tiempo real y restaura
-                tu DNS automáticamente al desactivar o cerrar NetPulse. Nota: navegadores con DNS
-                seguro (DoH) activado pueden saltarse el DNS del sistema.
+                Filtra páginas raras, pop-unders, IP loggers y trackers 100% offline con sinkhole
+                DNS local + canary anti-DoH. Observa consultas DNS en vivo y bloquea cualquier
+                dominio en 1 clic.
               </p>
               <div className="flex flex-wrap items-center gap-3 mt-2 text-[11px] font-mono-num text-slate-400">
                 <span className="inline-flex items-center gap-1 text-emerald-300">
                   <Lock className="w-3 h-3" /> 100% Offline
                 </span>
                 <span>·</span>
-                <span>{status.bundledDomainCount + status.customDomains.length} dominios cargados</span>
+                <span>{totalLoadedDomains.toLocaleString()} dominios activos</span>
+                <span>·</span>
+                <span>{status.totalQueriesSeen.toLocaleString()} consultas vistas</span>
                 <span>·</span>
                 <span>Upstream: {status.upstreamDns}</span>
               </div>
@@ -208,7 +232,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
             <button
               onClick={onTestBlock}
               disabled={!status.enabled}
-              title="Envía una consulta DNS de prueba (scam-test.netpulse.local) para verificar el bloqueo +1"
+              title="Envía una consulta DNS de prueba para verificar el bloqueo +1"
               className="px-3 py-2 rounded-xl text-xs font-medium bg-slate-900/90 border border-slate-700/80 hover:border-cyan-400/40 text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <FlaskConical className="w-3.5 h-3.5 text-cyan-300" />
@@ -232,6 +256,22 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Helpful Chrome DoH Diagnostic Tip when Shield is active */}
+        {status.enabled && status.totalQueriesSeen <= 3 && (
+          <div className="p-3.5 rounded-2xl bg-cyan-500/10 border border-cyan-400/30 flex items-start gap-3 text-xs">
+            <Info className="w-4 h-4 text-cyan-300 shrink-0 mt-0.5" />
+            <div className="text-slate-200 leading-relaxed">
+              <strong className="text-cyan-200">Consejo para Google Chrome / Edge:</strong> si abres
+              páginas y no ves consultas aparecer en el Monitor DNS de abajo, Chrome tiene activado{" "}
+              <em>DNS Seguro (DoH)</em> y se está saltando Windows. Abre{" "}
+              <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-200">
+                chrome://settings/security
+              </code>{" "}
+              y desactiva <strong>«Usar DNS seguro»</strong> para que todo pase por NetPulse Shield.
+            </div>
+          </div>
+        )}
 
         {/* Live Counter KPI Row */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -260,24 +300,27 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
             tone="text-amber-300"
           />
           <CounterCard
-            label="Trackers"
+            label="Trackers / Analítica"
             value={status.categoryCounts.trackers}
             tone="text-cyan-300"
           />
           <CounterCard
-            label="Personalizados / Adultos"
-            value={status.categoryCounts.custom + status.categoryCounts.adult}
+            label="Personalizados / .txt"
+            value={
+              status.categoryCounts.custom +
+              status.categoryCounts.imported +
+              status.categoryCounts.adult
+            }
             tone="text-indigo-300"
           />
         </div>
 
-        {/* Middle Grid: Categories + Custom Domain Blocker */}
+        {/* Middle Grid: Categories + Custom Domains & Local .txt Blocklists */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {/* Categories */}
           <div className="p-4 rounded-2xl glass-card space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-white">Categorías de Protección</h3>
-              <span className="text-[10px] text-slate-400">Efecto inmediato</span>
+              <span className="text-[10px] text-slate-400">Efecto inmediato + flush DNS</span>
             </div>
 
             <div className="space-y-2">
@@ -322,7 +365,6 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
             </div>
           </div>
 
-          {/* Custom Blocked Domains */}
           <div className="p-4 rounded-2xl glass-card flex flex-col justify-between gap-3">
             <div className="space-y-3">
               <div className="flex items-center justify-between">
@@ -337,7 +379,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                   type="text"
                   value={newDomain}
                   onChange={(e) => setNewDomain(e.target.value)}
-                  placeholder="ej. pagina-rara.xyz"
+                  placeholder="ej. acscdn.com o pagina-rara.xyz"
                   className="flex-1 bg-slate-900/90 border border-slate-700/80 focus:border-cyan-400/50 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 outline-none"
                 />
                 <button
@@ -350,16 +392,16 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                 </button>
               </form>
 
-              <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+              <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
                 {status.customDomains.length === 0 ? (
-                  <div className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-800 rounded-xl">
-                    Añade cualquier página o dominio que quieras bloquear y contar automáticamente.
+                  <div className="text-xs text-slate-500 py-4 text-center border border-dashed border-slate-800 rounded-xl">
+                    Añade dominios aquí o usa «Bloquear» en el Monitor DNS de abajo.
                   </div>
                 ) : (
                   status.customDomains.map((dom) => (
                     <div
                       key={dom}
-                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900/75 border border-slate-800/80"
+                      className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-slate-900/75 border border-slate-800/80"
                     >
                       <span className="font-mono-num text-xs text-slate-200 truncate">{dom}</span>
                       <button
@@ -374,10 +416,41 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Local Offline .txt Blocklists Card */}
+            <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800/90 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Listas Locales (.txt / .hosts / AdGuard)</span>
+                </div>
+                <button
+                  onClick={onReloadBlocklists}
+                  disabled={reloadingLists}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-400/35 text-emerald-200 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${reloadingLists ? "animate-spin" : ""}`} />
+                  Recargar
+                </button>
+              </div>
+              <div className="text-[10px] text-slate-400">
+                Coloca listas offline (HaGeZi, OISD, StevenBlack) en:{" "}
+                <span className="font-mono-num text-slate-300 break-all">
+                  {status.blocklistsDir}
+                </span>
+              </div>
+              <div className="text-[10px] font-mono-num text-slate-400">
+                Cargados:{" "}
+                <strong className="text-emerald-300">
+                  {status.importedDomainCount.toLocaleString()}
+                </strong>{" "}
+                dominios ({status.importedFileCount} archivo{status.importedFileCount === 1 ? "" : "s"})
+              </div>
+            </div>
           </div>
         </div>
 
-        {/* Bottom Grid: Top Blocked Domains + Live Event Log */}
+        {/* Bottom Grid: Top Blocked Domains + Live DNS Query Feed (Allowed + Blocked with 1-Click Block!) */}
         <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
           <div className="lg:col-span-2 p-4 rounded-2xl glass-card space-y-3">
             <div className="flex items-center gap-2">
@@ -389,7 +462,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                 Aún no hay bloqueos registrados.
               </div>
             ) : (
-              <div className="space-y-1.5 max-h-64 overflow-y-auto">
+              <div className="space-y-1.5 max-h-72 overflow-y-auto">
                 {status.topBlockedDomains.map((item) => {
                   const badge = categoryBadge(item.category);
                   return (
@@ -418,28 +491,47 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
           </div>
 
           <div className="lg:col-span-3 p-4 rounded-2xl glass-card space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Activity className="w-4 h-4 text-cyan-400" />
-                <h3 className="text-sm font-semibold text-white">Registro en Vivo de Bloqueos</h3>
+                <h3 className="text-sm font-semibold text-white">Monitor DNS en Vivo</h3>
               </div>
-              <span className="font-mono-num text-[11px] text-slate-400">
-                Últimos {status.recentEvents.length}
-              </span>
+              <div className="flex items-center gap-1 bg-slate-900/80 p-0.5 rounded-lg border border-slate-800 text-[11px]">
+                {(["all", "blocked", "allowed"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    onClick={() => setFeedFilter(tab)}
+                    className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                      feedFilter === tab
+                        ? "bg-cyan-500/20 text-cyan-200"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {tab === "all" ? "Todas" : tab === "blocked" ? "Bloqueadas" : "Permitidas"}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {status.recentEvents.length === 0 ? (
+            {filteredQueries.length === 0 ? (
               <div className="text-xs text-slate-500 py-8 text-center">
-                Cuando NetPulse Shield bloquee una consulta DNS sospechosa, aparecerá aquí al instante.
+                {status.enabled
+                  ? "Esperando consultas DNS... Navega en Chrome o Firefox para verlas en tiempo real aquí."
+                  : "Activa NetPulse Shield arriba para inspeccionar y filtrar consultas DNS en tiempo real."}
               </div>
             ) : (
-              <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-                {status.recentEvents.map((ev) => {
-                  const badge = categoryBadge(ev.category);
+              <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                {filteredQueries.map((ev) => {
+                  const badge = ev.blocked
+                    ? categoryBadge(ev.category)
+                    : {
+                        label: "Permitido",
+                        cls: "bg-emerald-500/12 text-emerald-300 border-emerald-500/25",
+                      };
                   return (
                     <div
                       key={ev.id}
-                      className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-slate-900/70 border border-slate-800/75 text-xs"
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900/70 border border-slate-800/75 text-xs"
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <span
@@ -450,6 +542,16 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                         <span className="font-mono-num text-slate-100 truncate">{ev.domain}</span>
                       </div>
                       <div className="flex items-center gap-2 shrink-0 font-mono-num text-[11px] text-slate-400">
+                        {!ev.blocked && (
+                          <button
+                            onClick={() => void onAddCustomDomain(ev.domain)}
+                            title={`Bloquear ${ev.domain} en 1 clic`}
+                            className="px-2 py-0.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-400/30 text-rose-200 text-[10px] flex items-center gap-1 cursor-pointer"
+                          >
+                            <Ban className="w-2.5 h-2.5" />
+                            Bloquear
+                          </button>
+                        )}
                         <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
                           {ev.queryType}
                         </span>

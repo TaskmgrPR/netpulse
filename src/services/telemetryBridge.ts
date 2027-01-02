@@ -57,7 +57,11 @@ export class TelemetryBridge {
       adult: false,
     },
     customDomains: ["ejemplo-raro.xyz"],
-    bundledDomainCount: 204,
+    bundledDomainCount: 412,
+    importedDomainCount: 0,
+    importedFileCount: 0,
+    blocklistsDir: "%APPDATA%\\NetPulse\\blocklists",
+    totalQueriesSeen: 0,
     totalBlocked: 0,
     categoryCounts: {
       malwarePhishing: 0,
@@ -65,9 +69,11 @@ export class TelemetryBridge {
       trackers: 0,
       adult: 0,
       custom: 0,
+      imported: 0,
     },
     topBlockedDomains: [],
     recentEvents: [],
+    recentQueries: [],
     message: "Modo Demo: activa y prueba el Escudo Web para simular bloqueos DNS.",
   };
 
@@ -375,6 +381,7 @@ export class TelemetryBridge {
     }
     this.demoShield = {
       ...this.demoShield,
+      totalQueriesSeen: 0,
       totalBlocked: 0,
       categoryCounts: {
         malwarePhishing: 0,
@@ -382,11 +389,24 @@ export class TelemetryBridge {
         trackers: 0,
         adult: 0,
         custom: 0,
+        imported: 0,
       },
       topBlockedDomains: [],
       recentEvents: [],
+      recentQueries: [],
     };
     return { ...this.demoShield };
+  }
+
+  public async reloadShieldBlocklists(): Promise<PolicyResult> {
+    if (this.liveModeActive && isTauriRuntime()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<PolicyResult>("reload_shield_blocklists");
+    }
+    return {
+      success: true,
+      message: "Simulador: listas locales .txt listas para cargar en modo nativo.",
+    };
   }
 
   public async testShieldBlock(): Promise<PolicyResult> {
@@ -397,6 +417,7 @@ export class TelemetryBridge {
     const now = Date.now();
     this.demoShield = {
       ...this.demoShield,
+      totalQueriesSeen: this.demoShield.totalQueriesSeen + 1,
       totalBlocked: this.demoShield.totalBlocked + 1,
       categoryCounts: {
         ...this.demoShield.categoryCounts,
@@ -419,6 +440,17 @@ export class TelemetryBridge {
         },
         ...this.demoShield.recentEvents,
       ].slice(0, 50),
+      recentQueries: [
+        {
+          id: `demo-sq-${now}`,
+          timestampMs: now,
+          domain: "scam-test.netpulse.local",
+          queryType: "A",
+          blocked: true,
+          category: "scams_suspicious",
+        },
+        ...this.demoShield.recentQueries,
+      ].slice(0, 80),
     };
     return {
       success: true,

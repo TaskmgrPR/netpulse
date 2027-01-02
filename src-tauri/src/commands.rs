@@ -418,6 +418,17 @@ pub async fn test_shield_block(
     Ok(res)
 }
 
+#[tauri::command]
+pub async fn reload_shield_blocklists(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<PolicyResult, String> {
+    let res = state.shield.reload_local_blocklists().await;
+    let st = state.shield.status(Some(res.message.clone())).await;
+    let _ = app.emit("netpulse://shield-status", &st);
+    Ok(res)
+}
+
 // ============================================================================
 // v0.4.0 — System Tray & App Settings
 // ============================================================================
