@@ -75,6 +75,7 @@ impl AppState {
                 geoip_loaded: false,
                 firewall_ready: false,
                 message: Some("Inicializando motor nativo...".to_string()),
+                warnings: vec![],
             }),
             known_apps: RwLock::new(HashMap::new()),
             app_policies: RwLock::new(HashMap::new()),
@@ -114,7 +115,9 @@ fn current_platform() -> &'static str {
 pub async fn get_engine_status(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<EngineStatus, String> {
-    Ok(state.engine_status.read().await.clone())
+    let mut st = state.engine_status.read().await.clone();
+    st.warnings = crate::collectors::current_warnings();
+    Ok(st)
 }
 
 #[tauri::command]

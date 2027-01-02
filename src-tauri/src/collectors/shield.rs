@@ -323,6 +323,8 @@ struct ShieldRuntime {
     upstream_dns: String,
     upstream_addr: Arc<RwLock<SocketAddr>>,
     ipv6_protected: bool,
+    /// Issue #30: Track whether `[::1]:53` listener was bound independently of current NIC IPv6 status
+    v6_listener_bound: bool,
     active_backup: DnsBackup,
     route_signature: String,
 }
@@ -654,6 +656,7 @@ impl ShieldManager {
                 upstream_dns: upstream_dns.clone(),
                 upstream_addr: upstream_addr_shared.clone(),
                 ipv6_protected: ipv6_actually_protected,
+                v6_listener_bound: want_v6,
                 active_backup: backup,
                 route_signature,
             });
@@ -713,8 +716,10 @@ impl ShieldManager {
         }
     }
 
-    /// Issue #21: Detects Wi-Fi / Ethernet NIC switches while Shield is active, restores the old NIC,
-    /// switches the new NIC to loopback, and updates `upstream_addr` atomically without DNS blackout!
+    /// Issues #21 & #30: Detects Wi-Fi / Ethernet NIC switches while Shield is active.
+    /// - Uses `v6_listener_bound` (not old `ipv6_protected`) so roaming from IPv6-off NIC to IPv6-on NIC enables IPv6 DNS!
+    /// - Detects the new NIC's DNS BEFORE restoring old NIC when switching distinct interfaces,
+    ///   and retries briefly (3×350ms) for DHCP settle on same-NIC SSID switches.
     async fn check_nic_roam_if_needed(&self, app_handle: &AppHandle) {
         let Ok(new_sig) = tokio::task::spawn_blocking(current_route_signature).await else {
             return;
@@ -723,7 +728,7 @@ impl ShieldManager {
             return;
         }
 
-        let (changed, old_backup, up_arc) = {
+        let (old_sig, old_backup, up_arc, v6_listener_bound) = {
             let rt_guard = self.runtime.lock().await;
             let Some(ref rt) = *rt_guard else {
                 return;
@@ -731,15 +736,41 @@ impl ShieldManager {
             if rt.route_signature == new_sig {
                 return;
             }
-            (true, rt.active_backup.clone(), rt.upstream_addr.clone())
+            (
+                rt.route_signature.clone(),
+                rt.active_backup.clone(),
+                rt.upstream_addr.clone(),
+                rt.v6_listener_bound,
+            )
         };
-        if !changed {
-            return;
+
+        let old_iface = old_sig.split('|').next().unwrap_or("");
+        let new_iface = new_sig.split('|').next().unwrap_or("");
+        let distinct_interface = !old_iface.is_empty() && !new_iface.is_empty() && old_iface != new_iface;
+
+        let mut new_backup_opt: Option<DnsBackup> = None;
+        if distinct_interface {
+            // Distinct interface: detect new NIC FIRST so we never unshield old NIC if new NIC isn't ready
+            if let Ok(Ok(b)) = tokio::task::spawn_blocking(detect_os_dns_backup).await {
+                let _ = tokio::task::spawn_blocking(move || restore_os_dns_blocking(&old_backup))
+                    .await;
+                new_backup_opt = Some(b);
+            }
+        } else {
+            // Same interface (e.g. Wi-Fi SSID switch): restore DHCP first, then wait briefly for DHCP DNS to settle
+            let _ = tokio::task::spawn_blocking(move || restore_os_dns_blocking(&old_backup)).await;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                if let Ok(Ok(b)) = tokio::task::spawn_blocking(detect_os_dns_backup).await {
+                    new_backup_opt = Some(b);
+                    break;
+                }
+            }
         }
 
-        // Restore old NIC cleanly, then detect & configure the newly active NIC
-        let _ = tokio::task::spawn_blocking(move || restore_os_dns_blocking(&old_backup)).await;
-        let Ok(Ok(mut new_backup)) = tokio::task::spawn_blocking(detect_os_dns_backup).await else {
+        let Some(mut new_backup) = new_backup_opt else {
             return;
         };
         let Ok(new_up_ip) = new_backup.upstream_dns.parse::<Ipv4Addr>() else {
@@ -749,14 +780,7 @@ impl ShieldManager {
             return;
         }
 
-        new_backup.windows_v6_switched = {
-            self.runtime
-                .lock()
-                .await
-                .as_ref()
-                .map(|r| r.ipv6_protected)
-                .unwrap_or(false)
-        };
+        new_backup.windows_v6_switched = v6_listener_bound;
         let nb_clone = new_backup.clone();
         let Ok(Ok(v6_ok)) =
             tokio::task::spawn_blocking(move || set_os_dns_to_loopback(&nb_clone)).await
@@ -2047,4 +2071,98 @@ fn set_os_dns_to_loopback(_backup: &DnsBackup) -> Result<bool, String> {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn restore_os_dns_blocking(_backup: &DnsBackup) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_domain_normalizes_and_rejects_public_suffixes() {
+        assert_eq!(
+            validate_domain("https://ACSCDN.COM./script/aclib.js").unwrap(),
+            "acscdn.com"
+        );
+        assert!(validate_domain("co.uk").is_err());
+        assert!(validate_domain("com.pr").is_err());
+        assert!(validate_domain("localhost").is_err());
+        assert!(validate_domain("1.2.3.4").is_err());
+        assert!(validate_domain("-bad.com").is_err());
+        assert_eq!(normalize_domain_input("Example.COM."), "example.com");
+    }
+
+    #[test]
+    fn brand_token_heuristic_respects_label_boundaries() {
+        let cats = ShieldCategories::default();
+        let empty = HashSet::new();
+        // Issue #28: "multicloud.work" must NOT false-positive on "icloud"
+        assert_eq!(
+            match_domain_category("multicloud.work", &cats, &empty, &empty),
+            None
+        );
+        // Real phishing lookalike on high-abuse TLD SHOULD match
+        assert_eq!(
+            match_domain_category("icloud-verify.xyz", &cats, &empty, &empty),
+            Some("scams_suspicious")
+        );
+        // Real brand domain must NEVER match
+        assert_eq!(
+            match_domain_category("www.icloud.com", &cats, &empty, &empty),
+            None
+        );
+    }
+
+    #[test]
+    fn matches_parent_suffix_for_bundled_and_custom_lists() {
+        let cats = ShieldCategories::default();
+        let mut custom = HashSet::new();
+        custom.insert("weird-site.xyz".to_string());
+        let empty = HashSet::new();
+
+        assert_eq!(
+            match_domain_category("sub.acscdn.com", &cats, &custom, &empty),
+            Some("scams_suspicious")
+        );
+        assert_eq!(
+            match_domain_category("s10.histats.com", &cats, &custom, &empty),
+            Some("trackers")
+        );
+        assert_eq!(
+            match_domain_category("static.cloudflareinsights.com", &cats, &custom, &empty),
+            Some("trackers")
+        );
+        assert_eq!(
+            match_domain_category("cdn.weird-site.xyz", &cats, &custom, &empty),
+            Some("custom")
+        );
+    }
+
+    #[test]
+    fn dns_parser_and_sinkhole_replies_follow_rfc() {
+        let query_a = build_test_dns_query("acscdn.com");
+        let parsed = parse_dns_question(&query_a).expect("valid query");
+        assert_eq!(parsed.domain, "acscdn.com");
+        assert_eq!(parsed.qtype, 1);
+
+        // A query -> NOERROR (0x80) with 1 answer = 0.0.0.0
+        let reply_a = build_sinkhole_reply(&query_a, parsed.question_end, 1);
+        assert_eq!(reply_a[3] & 0x0F, 0);
+        assert_eq!(u16::from_be_bytes([reply_a[6], reply_a[7]]), 1);
+        assert_eq!(&reply_a[reply_a.len() - 4..], &[0, 0, 0, 0]);
+
+        // HTTPS (qtype=65) -> NOERROR (0x80) NODATA (ANCOUNT=0), NOT NXDOMAIN!
+        let reply_https = build_sinkhole_reply(&query_a, parsed.question_end, 65);
+        assert_eq!(reply_https[3] & 0x0F, 0);
+        assert_eq!(u16::from_be_bytes([reply_https[6], reply_https[7]]), 0);
+
+        // Canary -> NXDOMAIN (RCODE=3)
+        let reply_nx = build_nxdomain_reply(&query_a, parsed.question_end);
+        assert_eq!(reply_nx[3] & 0x0F, 3);
+
+        // Truncated/compressed query -> None -> FORMERR (RCODE=1)
+        let bad_pkt = [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0xC0, 0x0C];
+        assert!(parse_dns_question(&bad_pkt).is_none());
+        let formerr = build_formerr_reply(&bad_pkt);
+        assert_eq!(formerr[3] & 0x0F, 1);
+    }
 }

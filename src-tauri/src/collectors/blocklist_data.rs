@@ -680,3 +680,57 @@ fn parse_blocklist_line(raw: &str) -> Option<String> {
 
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hosts_adguard_and_plain_blocklist_formats() {
+        assert_eq!(
+            parse_blocklist_line("0.0.0.0 acscdn.com # inline comment"),
+            Some("acscdn.com".to_string())
+        );
+        assert_eq!(
+            parse_blocklist_line("127.0.0.1 s10.histats.com"),
+            Some("s10.histats.com".to_string())
+        );
+        assert_eq!(
+            parse_blocklist_line("||static.cloudflareinsights.com^$third-party"),
+            Some("static.cloudflareinsights.com".to_string())
+        );
+        assert_eq!(
+            parse_blocklist_line("tracker.example.org"),
+            Some("tracker.example.org".to_string())
+        );
+        assert_eq!(parse_blocklist_line("# comment"), None);
+        assert_eq!(parse_blocklist_line("! adblock header"), None);
+        assert_eq!(parse_blocklist_line("@@||allowed.example.com^"), None);
+        assert_eq!(parse_blocklist_line("0.0.0.0 localhost"), None);
+    }
+
+    #[test]
+    fn bundled_trackers_avoid_root_saas_apex_breakage() {
+        for risky_apex in [
+            "adjust.com",
+            "branch.io",
+            "app.link",
+            "newrelic.com",
+            "bugsnag.com",
+            "sentry.io",
+            "conduit.com",
+            "babylon.com",
+        ] {
+            assert!(
+                !TRACKER_DOMAINS.contains(&risky_apex),
+                "unexpected apex domain in TRACKER_DOMAINS: {}",
+                risky_apex
+            );
+            assert!(
+                !MALWARE_PHISHING_DOMAINS.contains(&risky_apex),
+                "unexpected apex domain in MALWARE_PHISHING_DOMAINS: {}",
+                risky_apex
+            );
+        }
+    }
+}

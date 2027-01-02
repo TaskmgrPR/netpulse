@@ -13,10 +13,11 @@ use std::sync::Arc;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetBestInterface, GetExtendedTcpTable, GetIfTable2, GetIpForwardTable,
-    GetIpNetTable, MIB_IF_TABLE2, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE, MIB_IPNETROW_LH,
-    MIB_IPNETTABLE, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    FreeMibTable, GetBestInterface, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2,
+    GetIpForwardTable, GetIpNetTable, MIB_IF_TABLE2, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE,
+    MIB_IPNETROW_LH, MIB_IPNETTABLE, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+    MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -189,6 +190,9 @@ pub fn sample_interface_counters() -> InterfaceCounters {
 
         let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         if GetIfTable2(&mut table_ptr).is_err() || table_ptr.is_null() {
+            crate::collectors::record_warning(
+                "Windows GetIfTable2 falló al leer contadores de interfaz de red.",
+            );
             return InterfaceCounters {
                 interface_name: "Network".to_string(),
                 total_rx_bytes: 0,
@@ -261,6 +265,10 @@ pub fn sample_sockets() -> Vec<RawSocket> {
     let mut sockets = Vec::new();
     collect_tcp_v4(&mut sockets);
     collect_tcp_v6(&mut sockets);
+    // v0.5.0: Collect active Windows UDP IPv4 & IPv6 endpoints per PID (`GetExtendedUdpTable`)
+    let gateway_ip = get_default_gateway().unwrap_or_else(|| "192.168.1.1".to_string());
+    collect_udp_v4(&mut sockets, &gateway_ip);
+    collect_udp_v6(&mut sockets, &gateway_ip);
     sockets
 }
 
@@ -311,6 +319,10 @@ fn collect_tcp_v4(out: &mut Vec<RawSocket>) {
             }
         }
         if ret != NO_ERROR.0 {
+            crate::collectors::record_warning(format!(
+                "Windows GetExtendedTcpTable (IPv4) devolvió código {}.",
+                ret
+            ));
             return;
         }
 
@@ -387,6 +399,10 @@ fn collect_tcp_v6(out: &mut Vec<RawSocket>) {
             }
         }
         if ret != NO_ERROR.0 {
+            crate::collectors::record_warning(format!(
+                "Windows GetExtendedTcpTable (IPv4) devolvió código {}.",
+                ret
+            ));
             return;
         }
 
@@ -432,6 +448,167 @@ fn collect_tcp_v6(out: &mut Vec<RawSocket>) {
                 remote_ip,
                 remote_port,
                 state,
+            });
+        }
+    }
+}
+
+/// Collects active Windows IPv4 UDP sockets per PID (`GetExtendedUdpTable` / `UDP_TABLE_OWNER_PID`).
+/// Note: Windows UDP tables expose `(local_ip, local_port, pid)` because UDP is connectionless;
+/// endpoints are mapped cleanly to the LAN gateway rather than inventing fake remote GeoIP hosts.
+fn collect_udp_v4(out: &mut Vec<RawSocket>, gateway_ip: &str) {
+    unsafe {
+        let mut size = 0u32;
+        let _ = GetExtendedUdpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET.0 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if size == 0 {
+            return;
+        }
+
+        let mut buf = aligned_u64_buf(size as usize + 1024);
+        let mut ret = ERROR_INSUFFICIENT_BUFFER.0;
+        for _ in 0..MAX_FFI_RETRIES {
+            let mut cap = (buf.len() * size_of::<u64>()) as u32;
+            ret = GetExtendedUdpTable(
+                Some(buf.as_mut_ptr() as *mut c_void),
+                &mut cap,
+                false,
+                AF_INET.0 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if ret == NO_ERROR.0 {
+                break;
+            }
+            if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                buf = aligned_u64_buf(cap as usize + 1024);
+            } else {
+                crate::collectors::record_warning(format!(
+                    "Windows GetExtendedUdpTable (IPv4) devolvió código {}.",
+                    ret
+                ));
+                return;
+            }
+        }
+        if ret != NO_ERROR.0 {
+            return;
+        }
+
+        let rows: Vec<MIB_UDPROW_OWNER_PID> =
+            read_win32_table_rows(&buf, offset_of!(MIB_UDPTABLE_OWNER_PID, table));
+
+        let mut seen = HashSet::new();
+        for row in rows {
+            if row.dwOwningPid == 0 {
+                continue;
+            }
+            let local_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            if local_ip.is_loopback() {
+                continue;
+            }
+            let local_port = u16::from_be(row.dwLocalPort as u16);
+            if local_port == 0 {
+                continue;
+            }
+            if !seen.insert((row.dwOwningPid, local_port)) {
+                continue;
+            }
+            out.push(RawSocket {
+                pid: row.dwOwningPid,
+                protocol: TransportProtocol::Udp,
+                local_ip: local_ip.to_string(),
+                local_port,
+                remote_ip: gateway_ip.to_string(),
+                remote_port: local_port,
+                state: ConnectionState::UdpActive,
+            });
+        }
+    }
+}
+
+/// Collects active Windows IPv6 UDP sockets per PID (`GetExtendedUdpTable` / `AF_INET6`).
+fn collect_udp_v6(out: &mut Vec<RawSocket>, gateway_ip: &str) {
+    unsafe {
+        let mut size = 0u32;
+        let _ = GetExtendedUdpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET6.0 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if size == 0 {
+            return;
+        }
+
+        let mut buf = aligned_u64_buf(size as usize + 1024);
+        let mut ret = ERROR_INSUFFICIENT_BUFFER.0;
+        for _ in 0..MAX_FFI_RETRIES {
+            let mut cap = (buf.len() * size_of::<u64>()) as u32;
+            ret = GetExtendedUdpTable(
+                Some(buf.as_mut_ptr() as *mut c_void),
+                &mut cap,
+                false,
+                AF_INET6.0 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if ret == NO_ERROR.0 {
+                break;
+            }
+            if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                buf = aligned_u64_buf(cap as usize + 1024);
+            } else {
+                return;
+            }
+        }
+        if ret != NO_ERROR.0 {
+            return;
+        }
+
+        let rows: Vec<MIB_UDP6ROW_OWNER_PID> =
+            read_win32_table_rows(&buf, offset_of!(MIB_UDP6TABLE_OWNER_PID, table));
+
+        let mut seen = HashSet::new();
+        for row in rows {
+            if row.dwOwningPid == 0 {
+                continue;
+            }
+            let local_v6 = Ipv6Addr::from(row.ucLocalAddr);
+            if local_v6.is_loopback() {
+                continue;
+            }
+            let local_port = u16::from_be(row.dwLocalPort as u16);
+            if local_port == 0 {
+                continue;
+            }
+            if !seen.insert((row.dwOwningPid, local_port)) {
+                continue;
+            }
+            let local_ip = match local_v6.to_ipv4_mapped() {
+                Some(v4) => {
+                    if v4.is_loopback() {
+                        continue;
+                    }
+                    v4.to_string()
+                }
+                None => local_v6.to_string(),
+            };
+            out.push(RawSocket {
+                pid: row.dwOwningPid,
+                protocol: TransportProtocol::Udp,
+                local_ip,
+                local_port,
+                remote_ip: gateway_ip.to_string(),
+                remote_port: local_port,
+                state: ConnectionState::UdpActive,
             });
         }
     }
@@ -1251,4 +1428,34 @@ pub async fn remove_netpulse_rule(rule_name: &str) -> Result<PolicyResult, Strin
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_exe_rejects_unc_relative_env_and_control_chars() {
+        assert!(validate_local_exe_path(r"\\evil-server\share\app.exe").is_err());
+        assert!(validate_local_exe_path(r"relative\app.exe").is_err());
+        assert!(validate_local_exe_path(r"C:\Users\%USERNAME%\app.exe").is_err());
+        assert!(validate_local_exe_path("C:\\app.exe\n").is_err());
+        assert!(validate_local_exe_path(r#"C:\bad"quote\app.exe"#).is_err());
+    }
+
+    #[test]
+    fn validate_exe_rejects_critical_windows_system_binaries() {
+        assert!(validate_local_exe_path(r"C:\Windows\System32\svchost.exe").is_err());
+        assert!(validate_local_exe_path(r"C:\Windows\System32\lsass.exe").is_err());
+        assert!(validate_local_exe_path(r"C:\Windows\System32\netsh.exe").is_err());
+        assert!(validate_local_exe_path(r"C:\Windows\System32\cmd.exe").is_err());
+    }
+
+    #[test]
+    fn fnv1a_matches_shared_firewall_hash() {
+        assert_eq!(
+            fnv1a_hex(r"C:\Apps\Demo.exe"),
+            crate::collectors::firewall::rule_hash_hex(r"c:\apps\demo.exe")
+        );
+    }
 }

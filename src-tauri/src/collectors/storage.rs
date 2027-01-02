@@ -121,20 +121,21 @@ fn resolve_unix_data_dir() -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
 
     let euid = get_unix_euid();
+    // Issue #31: Always use ONE canonical root directory (`/var/lib/netpulse`) when euid == 0
+    // regardless of whether invoked via `sudo`, `sudo -i`, `sudo -H`, or `su -`!
+    if euid == 0 {
+        return Some(PathBuf::from("/var/lib/netpulse"));
+    }
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
             let home_path = PathBuf::from(trimmed);
-            // Issue #8: refuse writing root-owned files into a `$HOME` owned by a different user (`sudo -E`)
             if let Ok(meta) = fs::metadata(&home_path) {
                 if meta.uid() == euid {
                     return Some(home_path.join(".config").join("netpulse"));
                 }
             }
         }
-    }
-    if euid == 0 {
-        return Some(PathBuf::from("/var/lib/netpulse"));
     }
     None
 }
@@ -174,9 +175,13 @@ fn read_json_file<T: DeserializeOwned + Default>(filename: &str) -> (T, bool) {
     let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     match serde_json::from_slice::<T>(clean) {
         Ok(val) => (val, false),
-        Err(_) => {
+        Err(e) => {
             let corrupt_name = format!("{}.corrupt-{}", filename, now_nanos());
-            let _ = fs::rename(&path, dir.join(corrupt_name));
+            let _ = fs::rename(&path, dir.join(&corrupt_name));
+            crate::collectors::record_warning(format!(
+                "Archivo {} corrupto ({}); preservado como {}.",
+                filename, e, corrupt_name
+            ));
             (T::default(), true)
         }
     }

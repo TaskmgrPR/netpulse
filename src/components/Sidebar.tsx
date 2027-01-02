@@ -118,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="text-sm font-semibold tracking-wide text-white flex items-center gap-1.5">
               NetPulse
               <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/60">
-                v0.4.1
+                v0.5.0
               </span>
             </div>
             <div className="text-[11px] text-slate-400">Live Network Map</div>
@@ -243,6 +243,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <StatusDot label="MMDB" on={Boolean(engineStatus?.geoipLoaded)} />
             <StatusDot label="Firewall" on={Boolean(engineStatus?.firewallReady)} />
           </div>
+
+          {(engineStatus?.warnings?.length ?? 0) > 0 && (
+            <div
+              className="hidden lg:flex items-start gap-1.5 mt-2 pt-2 border-t border-amber-500/25 text-[10px] text-amber-300 leading-snug"
+              title={engineStatus?.warnings?.join("\n")}
+            >
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <span className="truncate">
+                {engineStatus?.warnings?.length} aviso(s) de diagnóstico
+              </span>
+            </div>
+          )}
 
           {mode === "mock" && (
             <div className="hidden lg:flex items-start gap-1.5 mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] text-slate-400 leading-snug">

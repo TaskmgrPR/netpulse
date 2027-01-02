@@ -484,7 +484,26 @@ const LocalHostInspector: React.FC<{
                 : "No (Modo estándar)"
           }
         />
+        <InfoRow
+          label="Consumo por app"
+          value={
+            engineStatus?.etwActive
+              ? "Exacto por socket (ETW)"
+              : "Estimado (NIC real + I/O)"
+          }
+        />
       </div>
+
+      {(engineStatus?.warnings?.length ?? 0) > 0 && (
+        <div className="rounded-xl p-3 bg-amber-500/10 border border-amber-400/30 space-y-1.5 text-[11px] text-amber-200">
+          <div className="font-semibold text-amber-300">Diagnósticos del Motor</div>
+          {engineStatus?.warnings?.map((w, idx) => (
+            <div key={idx} className="text-amber-100/85 leading-snug">
+              • {w}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   </>
 );

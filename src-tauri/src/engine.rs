@@ -76,12 +76,13 @@ impl TelemetryEngine {
             geoip_loaded: geoip::has_mmdb_loaded(),
             firewall_ready: self.elevated,
             message: Some(if self.elevated {
-                "Motor nativo 100% offline con privilegios completos (Sockets IPv4/IPv6 + Firewall)."
+                "Motor nativo 100% offline con privilegios completos (Sockets TCP/UDP IPv4/IPv6 + Firewall · consumo por app estimado vía NIC + I/O)."
                     .to_string()
             } else {
-                "Modo parcial sin privilegios: conexiones activas visibles; ejecuta como Admin/sudo para Firewall y procesos protegidos."
+                "Modo parcial sin privilegios: conexiones activas visibles; ejecuta como Admin/sudo para Firewall, Escudo DNS y procesos protegidos."
                     .to_string()
             }),
+            warnings: collectors::current_warnings(),
         }
     }
 
@@ -212,20 +213,7 @@ impl TelemetryEngine {
                 .map(|p| p.exe_path.clone())
                 .unwrap_or_else(|| proc_name.clone());
 
-            // Issue #22: Key app_id by canonical exe_path hash so two binaries sharing a basename
-            // (e.g. different python.exe venvs or a spoofed Downloads\chrome.exe) never collide in known_apps!
-            let app_id = if exe_path.contains('\\') || exe_path.contains('/') {
-                let canon_key = std::fs::canonicalize(&exe_path)
-                    .map(|p| {
-                        let s = p.to_string_lossy();
-                        s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string()
-                    })
-                    .unwrap_or_else(|_| exe_path.clone());
-                let short_hash = &crate::collectors::firewall::rule_hash_hex(&canon_key)[..8];
-                format!("app:{}:{}", proc_name.to_lowercase(), short_hash)
-            } else {
-                format!("app:{}", proc_name.to_lowercase())
-            };
+            let app_id = crate::collectors::firewall::canonical_app_id(&proc_name, &exe_path);
             let app_policy = app_policies
                 .get(&app_id)
                 .cloned()

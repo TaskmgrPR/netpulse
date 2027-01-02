@@ -596,110 +596,9 @@ pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesRes
             }
             let text = String::from_utf8_lossy(&output.stdout);
             for (line_idx, line) in text.lines().enumerate() {
-                let l = line.trim();
-                if !l.starts_with("-A ") {
-                    continue;
+                if let Some(rule) = parse_iptables_rule_line(line, family, line_idx, elevated) {
+                    rules.push(rule);
                 }
-                let tokens = split_iptables_tokens(l);
-                let chain = tokens.get(1).map(|s| s.as_str()).unwrap_or("OTHER");
-                let direction = match chain {
-                    "OUTPUT" => "outbound",
-                    "INPUT" => "inbound",
-                    _ => "both",
-                };
-
-                // Issue #24: Parse `-j`/`--jump`, `!` negations, and `-s` vs `-d` accurately from tokens!
-                let mut jump_target: Option<String> = None;
-                let mut src_ip: Option<String> = None;
-                let mut dst_ip: Option<String> = None;
-                let mut proto = "ANY".to_string();
-                let mut comment: Option<String> = None;
-                let mut negated = false;
-
-                let mut i = 2usize;
-                while i < tokens.len() {
-                    let tok = tokens[i].as_str();
-                    if tok == "!" {
-                        negated = true;
-                        i += 1;
-                        continue;
-                    }
-                    match tok {
-                        "-j" | "--jump" if i + 1 < tokens.len() => {
-                            jump_target = Some(tokens[i + 1].clone());
-                            negated = false;
-                            i += 2;
-                        }
-                        "-s" | "--source" if i + 1 < tokens.len() => {
-                            let val = if negated {
-                                format!("! {}", tokens[i + 1])
-                            } else {
-                                tokens[i + 1].clone()
-                            };
-                            src_ip = Some(val);
-                            negated = false;
-                            i += 2;
-                        }
-                        "-d" | "--destination" if i + 1 < tokens.len() => {
-                            let val = if negated {
-                                format!("! {}", tokens[i + 1])
-                            } else {
-                                tokens[i + 1].clone()
-                            };
-                            dst_ip = Some(val);
-                            negated = false;
-                            i += 2;
-                        }
-                        "-p" | "--protocol" if i + 1 < tokens.len() => {
-                            proto = if negated {
-                                format!("! {}", tokens[i + 1].to_uppercase())
-                            } else {
-                                tokens[i + 1].to_uppercase()
-                            };
-                            negated = false;
-                            i += 2;
-                        }
-                        "--comment" if i + 1 < tokens.len() => {
-                            comment = Some(tokens[i + 1].clone());
-                            negated = false;
-                            i += 2;
-                        }
-                        _ => {
-                            negated = false;
-                            i += 1;
-                        }
-                    }
-                }
-
-                if !matches!(jump_target.as_deref(), Some("DROP") | Some("REJECT")) {
-                    continue;
-                }
-
-                let remote_ip = match chain {
-                    "OUTPUT" => dst_ip.or(src_ip),
-                    "INPUT" => src_ip.or(dst_ip),
-                    _ => dst_ip.or(src_ip),
-                };
-
-                let is_netpulse = comment
-                    .as_deref()
-                    .map(|c| c.starts_with("NetPulse_"))
-                    .unwrap_or(false);
-                let display_name = comment
-                    .clone()
-                    .unwrap_or_else(|| format!("{} {} ({})", family, chain, line_idx));
-
-                rules.push(OsBlockedRule {
-                    id: format!("linux-{}-{}-{}", family, chain, line_idx),
-                    name: display_name,
-                    direction: direction.to_string(),
-                    program: None,
-                    remote_addresses: remote_ip,
-                    protocol: proto,
-                    enabled: true,
-                    source: if is_netpulse { "netpulse" } else { "system" }.to_string(),
-                    can_remove: is_netpulse && elevated,
-                });
             }
         }
 
@@ -769,4 +668,163 @@ fn split_iptables_tokens(line: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+fn parse_iptables_rule_line(
+    line: &str,
+    family: &str,
+    line_idx: usize,
+    elevated: bool,
+) -> Option<crate::models::OsBlockedRule> {
+    let l = line.trim();
+    if !l.starts_with("-A ") {
+        return None;
+    }
+    let tokens = split_iptables_tokens(l);
+    let chain = tokens.get(1).map(|s| s.as_str()).unwrap_or("OTHER");
+    let direction = match chain {
+        "OUTPUT" => "outbound",
+        "INPUT" => "inbound",
+        _ => "both",
+    };
+
+    let mut jump_target: Option<String> = None;
+    let mut src_ip: Option<String> = None;
+    let mut dst_ip: Option<String> = None;
+    let mut proto = "ANY".to_string();
+    let mut comment: Option<String> = None;
+    let mut negated = false;
+
+    let mut i = 2usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "!" {
+            negated = true;
+            i += 1;
+            continue;
+        }
+        match tok {
+            "-j" | "--jump" if i + 1 < tokens.len() => {
+                jump_target = Some(tokens[i + 1].clone());
+                negated = false;
+                i += 2;
+            }
+            "-s" | "--source" if i + 1 < tokens.len() => {
+                let val = if negated {
+                    format!("! {}", tokens[i + 1])
+                } else {
+                    tokens[i + 1].clone()
+                };
+                src_ip = Some(val);
+                negated = false;
+                i += 2;
+            }
+            "-d" | "--destination" if i + 1 < tokens.len() => {
+                let val = if negated {
+                    format!("! {}", tokens[i + 1])
+                } else {
+                    tokens[i + 1].clone()
+                };
+                dst_ip = Some(val);
+                negated = false;
+                i += 2;
+            }
+            "-p" | "--protocol" if i + 1 < tokens.len() => {
+                proto = if negated {
+                    format!("! {}", tokens[i + 1].to_uppercase())
+                } else {
+                    tokens[i + 1].to_uppercase()
+                };
+                negated = false;
+                i += 2;
+            }
+            "--comment" if i + 1 < tokens.len() => {
+                comment = Some(tokens[i + 1].clone());
+                negated = false;
+                i += 2;
+            }
+            _ => {
+                negated = false;
+                i += 1;
+            }
+        }
+    }
+
+    if !matches!(jump_target.as_deref(), Some("DROP") | Some("REJECT")) {
+        return None;
+    }
+
+    let remote_ip = match chain {
+        "OUTPUT" => dst_ip.or(src_ip),
+        "INPUT" => src_ip.or(dst_ip),
+        _ => dst_ip.or(src_ip),
+    };
+
+    let is_netpulse = comment
+        .as_deref()
+        .map(|c| c.starts_with("NetPulse_"))
+        .unwrap_or(false);
+    let display_name = comment.unwrap_or_else(|| format!("{} {} ({})", family, chain, line_idx));
+
+    Some(crate::models::OsBlockedRule {
+        id: format!("linux-{}-{}-{}", family, chain, line_idx),
+        name: display_name,
+        direction: direction.to_string(),
+        program: None,
+        remote_addresses: remote_ip,
+        protocol: proto,
+        enabled: true,
+        source: if is_netpulse { "netpulse" } else { "system" }.to_string(),
+        can_remove: is_netpulse && elevated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_iptables_tokens_preserves_quoted_comments() {
+        let toks = split_iptables_tokens(
+            r#"-A INPUT -s 10.0.0.5 -m comment --comment "Block Bad Scanner" -j DROP"#,
+        );
+        assert!(toks.contains(&"Block Bad Scanner".to_string()));
+    }
+
+    #[test]
+    fn parse_iptables_preserves_negated_source_and_direction() {
+        let rule = parse_iptables_rule_line(
+            "-A INPUT ! -s 192.168.1.0/24 -p tcp -j DROP",
+            "IPv4",
+            1,
+            true,
+        )
+        .expect("should parse DROP rule");
+        assert_eq!(rule.direction, "inbound");
+        assert_eq!(rule.remote_addresses.as_deref(), Some("! 192.168.1.0/24"));
+        assert_eq!(rule.protocol, "TCP");
+        assert_eq!(rule.source, "system");
+    }
+
+    #[test]
+    fn parse_iptables_identifies_netpulse_rule_and_ignores_accept() {
+        let np = parse_iptables_rule_line(
+            r#"-A OUTPUT -d 1.2.3.4/32 -m comment --comment "NetPulse_1.2.3.4" -j DROP"#,
+            "IPv4",
+            2,
+            true,
+        )
+        .expect("should parse NetPulse rule");
+        assert_eq!(np.source, "netpulse");
+        assert!(np.can_remove);
+        assert_eq!(np.remote_addresses.as_deref(), Some("1.2.3.4/32"));
+
+        assert!(parse_iptables_rule_line(
+            "-A INPUT -s 10.0.0.1 -j ACCEPT",
+            "IPv4",
+            3,
+            true
+        )
+        .is_none());
+    }
 }

@@ -14,8 +14,32 @@ pub mod windows;
 pub mod linux;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use crate::collectors::types::{HostIdentity, InterfaceCounters, RawProcessInfo, RawSocket};
 use crate::models::LanDeviceNode;
+
+const MAX_DIAGNOSTIC_WARNINGS: usize = 8;
+static DIAGNOSTIC_WARNINGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Records a non-fatal collector warning to stderr and surfaces it in `EngineStatus.warnings` (zero silent failures).
+pub fn record_warning(msg: impl Into<String>) {
+    let text = msg.into();
+    eprintln!("[NetPulse] {}", text);
+    let lock = DIAGNOSTIC_WARNINGS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = lock.lock() {
+        if !list.iter().any(|existing| existing == &text) {
+            list.insert(0, text);
+            if list.len() > MAX_DIAGNOSTIC_WARNINGS {
+                list.truncate(MAX_DIAGNOSTIC_WARNINGS);
+            }
+        }
+    }
+}
+
+pub fn current_warnings() -> Vec<String> {
+    let lock = DIAGNOSTIC_WARNINGS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().map(|g| g.clone()).unwrap_or_default()
+}
 
 pub fn is_elevated() -> bool {
     #[cfg(target_os = "windows")]

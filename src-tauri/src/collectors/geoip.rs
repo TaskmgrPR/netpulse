@@ -111,8 +111,15 @@ fn open_first_mmdb(dirs: &[PathBuf], filenames: &[&str]) -> Option<maxminddb::Re
         for name in filenames {
             let path = dir.join(name);
             if path.is_file() {
-                if let Ok(reader) = maxminddb::Reader::open_readfile(&path) {
-                    return Some(reader);
+                match maxminddb::Reader::open_readfile(&path) {
+                    Ok(reader) => return Some(reader),
+                    Err(e) => {
+                        crate::collectors::record_warning(format!(
+                            "Error al abrir base GeoIP local {} ({}); usando Prefix DB integrada.",
+                            path.display(),
+                            e
+                        ));
+                    }
                 }
             }
         }
@@ -713,4 +720,35 @@ fn is_private_v4(addr: Ipv4Addr) -> bool {
         || addr.is_unspecified()
         || addr.is_multicast()
         || (addr.octets()[0] == 100 && (addr.octets()[1] & 0b1100_0000) == 64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_ipv4_and_ipv6_local_vs_public_accurately() {
+        assert!(is_private_or_local_ip("192.168.1.10"));
+        assert!(is_private_or_local_ip("10.0.0.1"));
+        assert!(is_private_or_local_ip("100.64.0.1")); // CGNAT
+        assert!(is_private_or_local_ip("127.0.0.1"));
+        assert!(is_private_or_local_ip("::1"));
+        assert!(is_private_or_local_ip("fe80::1"));
+        assert!(is_private_or_local_ip("fd12:3456::1")); // ULA
+        assert!(is_private_or_local_ip("::ffff:192.168.0.5"));
+
+        assert!(!is_private_or_local_ip("1.1.1.1"));
+        assert!(!is_private_or_local_ip("8.8.8.8"));
+        assert!(!is_private_or_local_ip("2606:4700:4700::1111"));
+        assert!(!is_private_or_local_ip("::ffff:8.8.8.8"));
+    }
+
+    #[test]
+    fn offline_prefix_lookup_resolves_known_public_ips() {
+        let map = lookup_ips_offline(&["1.1.1.1".to_string(), "8.8.8.8".to_string()]);
+        let cf = map.get("1.1.1.1").expect("1.1.1.1 resolved");
+        let gg = map.get("8.8.8.8").expect("8.8.8.8 resolved");
+        assert_ne!(cf.country_code, "UN");
+        assert_ne!(gg.country_code, "UN");
+    }
 }

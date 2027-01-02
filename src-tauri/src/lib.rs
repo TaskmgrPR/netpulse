@@ -240,18 +240,44 @@ pub fn run() {
                 }
                 let _ = handle.emit("netpulse://engine-status", &initial_status);
 
-                // Sync existing NetPulse_* IP block rules from OS firewall into `blocked_ips` at startup
+                // Issue #29: Sync BOTH NetPulse_* IP rules AND NetPulse_Block_App_* rules at startup!
                 if let Ok(os_rules) = crate::collectors::firewall::list_os_blocked_rules().await {
                     let mut blocked_set = state.blocked_ips.write().await;
+                    let mut policies_map = state.app_policies.write().await;
+                    let mut known_map = state.known_apps.write().await;
                     for r in os_rules.rules {
-                        if r.source == "netpulse" {
-                            if let Some(ref addr_str) = r.remote_addresses {
-                                for token in addr_str.split(',') {
-                                    let clean_ip = token.split('/').next().unwrap_or("").trim();
-                                    if let Ok(ip) = clean_ip.parse::<std::net::IpAddr>() {
-                                        blocked_set.insert(ip.to_string());
-                                    }
+                        if r.source != "netpulse" {
+                            continue;
+                        }
+                        if let Some(ref addr_str) = r.remote_addresses {
+                            for token in addr_str.split(',') {
+                                let clean_ip = token.split('/').next().unwrap_or("").trim();
+                                if let Ok(ip) = clean_ip.parse::<std::net::IpAddr>() {
+                                    blocked_set.insert(ip.to_string());
                                 }
+                            }
+                        }
+                        if let Some(ref prog) = r.program {
+                            let trimmed = prog.trim();
+                            if !trimmed.is_empty() {
+                                let basename = trimmed
+                                    .rsplit(['\\', '/'])
+                                    .next()
+                                    .unwrap_or(trimmed);
+                                let app_id = crate::collectors::firewall::canonical_app_id(
+                                    basename, trimmed,
+                                );
+                                policies_map.insert(
+                                    app_id.clone(),
+                                    crate::models::FirewallPolicy::Block,
+                                );
+                                known_map.insert(
+                                    app_id,
+                                    (
+                                        trimmed.to_string(),
+                                        crate::collectors::types::friendly_app_name(basename),
+                                    ),
+                                );
                             }
                         }
                     }

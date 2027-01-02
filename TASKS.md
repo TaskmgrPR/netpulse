@@ -19,7 +19,7 @@
 
 ## Fase 2 — Backend Nativo Multiplataforma en Rust (v0.2.0 → v0.3.1)
 ### Windows (`src-tauri/src/collectors/windows.rs`)
-- [x] Conexiones TCP IPv4/IPv6 vía Windows IP Helper (`GetExtendedTcpTable` + `QueryFullProcessImageNameW` + RAII) *(parcial: falta colector UDP nativo `GetExtendedUdpTable`)*
+- [x] Conexiones TCP/UDP IPv4/IPv6 vía Windows IP Helper (`GetExtendedTcpTable` + `GetExtendedUdpTable` + `QueryFullProcessImageNameW` + RAII) *(endpoints UDP locales en `v0.5.0`; remoto por datagrama requiere ETW)*
 - [x] Consumo real `rxBps` / `txBps` vía `GetIfTable2` + `GetBestInterface` + ponderación por `GetProcessIoCounters`
 - [x] Escáner LAN (`GetIpNetTable` + `GetIpForwardTable` + barrido `/24` acotado + OUI vendor)
 - [x] Reglas reales de bloqueo/permiso en Windows Firewall (`%SystemRoot%\System32\netsh.exe`, prefijo `NetPulse_`, rollback atómico, canonicalización)
@@ -43,7 +43,8 @@
 - [x] **System Tray nativo** (Windows & Linux con detección segura de bandeja y opt-in `minimizeToTray: false` por defecto)
 - [x] Empaquetado e instaladores automáticos Windows (`.exe` NSIS, `.msi`) y Linux (`.AppImage`, `.deb`, `.rpm`) vía GitHub Actions
 - [ ] Alertas avanzadas adicionales (detección de cambio de DNS externo y primera salida a internet persistente entre sesiones; nuevas apps y nuevos dispositivos LAN ya activos)
-- [ ] Colector UDP nativo en Windows (`GetExtendedUdpTable`) y lectura de `nftables` en Linux
+- [x] Colector UDP nativo en Windows (`GetExtendedUdpTable` IPv4/IPv6) + suite de tests unitarios Rust (`cargo test --lib` en CI Windows & Linux) + diagnósticos visibles (`EngineStatus.warnings`) + matriz de privilegios y transparencia en `README.md` (`v0.5.0`)
+- [ ] Lectura de `nftables` en Linux y migración futura a WFP nativo en Windows / ETW por socket
 - [ ] Persistencia histórica de tráfico en SQLite (`24h / 7d / 30d` para el gráfico GlassWire)
 - [ ] Firma automática de instaladores Windows con SignPath Foundation al recibir aprobación
 - [ ] Iconos reales de ejecutables de Windows (`.exe` → PNG base64 cacheado)
@@ -53,4 +54,5 @@
 ## Handoff Notes
 - **2027-01-01 (Gemini):** Fundación, contrato IPC, colectores nativos Windows/Linux, GeoIP 100% offline, Natural Earth 1:50m y endurecimiento de seguridad (`v0.1.0` → `v0.3.1`).
 - **2027-01-02 (Gemini):** Publicada `v0.4.0` (System Tray, Firewall History & OS Rules, NetPulse Shield DNS Sinkhole, fix GeoIP Puerto Rico).
-- **2027-01-02 (Gemini — v0.4.1):** Resueltos los 17 issues abiertos por `frifrajr` (`#1`–`#17`), ampliada la lista offline con endpoints específicos (incluyendo `acscdn.com`, `histats.com`, `cloudflareinsights.com`), añadido cargador local `.txt`, monitor DNS en vivo con bloqueo en 1 clic y canary anti-DoH.
+- **2027-01-02 (Gemini — v0.4.1):** Resueltos los 28 issues abiertos por `frifrajr` (`#1`–`#28`), ampliada la lista offline con endpoints específicos (`acscdn.com`, `histats.com`, `cloudflareinsights.com`), cargador local `.txt`, monitor DNS en vivo con bloqueo en 1 clic, instancia única, TCP `:53` y canary anti-DoH.
+- **2027-01-02 (Gemini — v0.5.0):** Añadido colector UDP en Windows (`GetExtendedUdpTable` IPv4/IPv6), suite real de tests unitarios Rust en CI (`cargo test --lib`), diagnósticos visibles (`EngineStatus.warnings`), transparencia técnica en `README.md` y resueltos los 3 issues finales (`#29`, `#30`, `#31`).

@@ -152,6 +152,7 @@ export interface EngineStatus {
   geoipLoaded: boolean;
   firewallReady: boolean;
   message?: string;
+  warnings?: string[];
 }
 
 export interface PolicyResult {
