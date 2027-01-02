@@ -46,6 +46,51 @@ fn register_windows_shutdown_hook(shield: Arc<ShieldManager>) {
     }
 }
 
+/// Issue #23: On vanilla GNOME without AppIndicator extension, `TrayIconBuilder::build()` can succeed
+/// even though no StatusNotifierHost is rendering tray icons. Verify D-Bus StatusNotifierWatcher first!
+#[cfg(target_os = "linux")]
+fn linux_status_notifier_host_registered() -> bool {
+    use std::process::Command;
+
+    if let Ok(out) = Command::new("/usr/bin/busctl")
+        .args([
+            "--user",
+            "get-property",
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+            "IsStatusNotifierHostRegistered",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).trim() == "b true";
+        }
+    }
+
+    if let Ok(out) = Command::new("/usr/bin/gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.kde.StatusNotifierWatcher",
+            "--object-path",
+            "/StatusNotifierWatcher",
+            "--method",
+            "org.freedesktop.DBus.Properties.Get",
+            "org.kde.StatusNotifierWatcher",
+            "IsStatusNotifierHostRegistered",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).contains("true");
+        }
+    }
+
+    false
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = Arc::new(AppState::new_live());
@@ -58,6 +103,15 @@ pub fn run() {
     let state_for_exit = app_state.clone();
 
     let app = tauri::Builder::default()
+        // Issue #18: Single-instance lock prevents a second launch from wiping active Shield DNS backup
+        // and brings the hidden tray window back to the foreground cleanly!
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .manage(app_state.clone())
         .on_window_event(move |window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -73,7 +127,6 @@ pub fn run() {
         })
         .setup(move |app| {
             // Configure native System Tray icon & quick menu (Windows & Linux)
-            // Issue #16: Label tray pause accurately as pausing live UI updates
             let item_show = MenuItemBuilder::with_id("tray_show", "Abrir NetPulse").build(app)?;
             let item_pause =
                 MenuItemBuilder::with_id("tray_pause", "Pausar / Reanudar vista en vivo")
@@ -124,7 +177,12 @@ pub fn run() {
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
-            let tray_ok = tray_builder.build(app).is_ok();
+            let built_ok = tray_builder.build(app).is_ok();
+            #[cfg(target_os = "linux")]
+            let tray_ok = built_ok && linux_status_notifier_host_registered();
+            #[cfg(not(target_os = "linux"))]
+            let tray_ok = built_ok;
+
             state_for_setup
                 .tray_available
                 .store(tray_ok, Ordering::Relaxed);
@@ -182,7 +240,7 @@ pub fn run() {
                 }
                 let _ = handle.emit("netpulse://engine-status", &initial_status);
 
-                // Issue #10: Sync existing NetPulse_* IP block rules from the OS firewall into `blocked_ips` at startup
+                // Sync existing NetPulse_* IP block rules from OS firewall into `blocked_ips` at startup
                 if let Ok(os_rules) = crate::collectors::firewall::list_os_blocked_rules().await {
                     let mut blocked_set = state.blocked_ips.write().await;
                     for r in os_rules.rules {

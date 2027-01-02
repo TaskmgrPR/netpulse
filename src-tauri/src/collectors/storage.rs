@@ -103,7 +103,14 @@ pub fn data_dir() -> Option<PathBuf> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            // Issue #25: `/var/lib/netpulse` is 0o755 so unprivileged launches can read the public
+            // `dns_recovery_pending` marker while JSON state files stay strictly 0o600!
+            let mode = if dir == &PathBuf::from("/var/lib/netpulse") {
+                0o755
+            } else {
+                0o700
+            };
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
         }
     }
     base
@@ -312,5 +319,46 @@ pub fn load_shield_state() -> PersistedShieldState {
 }
 
 pub fn save_shield_state(state: &PersistedShieldState) -> Result<(), String> {
-    write_json_atomic("shield_state.json", state)
+    let res = write_json_atomic("shield_state.json", state);
+    sync_root_recovery_marker(state.saved_dns_backup.is_some());
+    res
+}
+
+/// Issue #25: Keeps a tiny world-readable marker in `/var/lib/netpulse/dns_recovery_pending`
+/// (zero sensitive data) so unprivileged desktop launches still see the `recoveryPending` banner
+/// even when Shield ran under `sudo` with root-owned 0o600 state files.
+pub fn sync_root_recovery_marker(pending: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if get_unix_euid() != 0 {
+            return;
+        }
+        let dir = PathBuf::from("/var/lib/netpulse");
+        let marker = dir.join("dns_recovery_pending");
+        if pending {
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+            if fs::write(&marker, b"1\n").is_ok() {
+                let _ = fs::set_permissions(&marker, fs::Permissions::from_mode(0o644));
+            }
+        } else {
+            let _ = fs::remove_file(&marker);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pending;
+    }
+}
+
+pub fn has_root_recovery_marker() -> bool {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/var/lib/netpulse/dns_recovery_pending").is_file()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }

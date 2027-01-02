@@ -476,7 +476,13 @@ const LocalHostInspector: React.FC<{
         />
         <InfoRow
           label="Privilegios Admin"
-          value={engineStatus?.elevated ? "Sí (ETW habilitado)" : "No (Modo estándar)"}
+          value={
+            engineStatus?.etwActive
+              ? "Sí (ETW habilitado)"
+              : engineStatus?.elevated
+                ? "Sí (Administrador / root)"
+                : "No (Modo estándar)"
+          }
         />
       </div>
     </div>

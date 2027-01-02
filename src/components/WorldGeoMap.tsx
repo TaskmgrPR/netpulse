@@ -598,8 +598,10 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
     if (Math.hypot(dxPx, dyPx) > 4) dragRef.current.moved = true;
 
     const rect = svgRef.current.getBoundingClientRect();
-    const dxWorld = (dxPx / rect.width) * vbW;
-    const dyWorld = (dyPx / rect.height) * vbH;
+    // Issue #26: Use rendered preserveAspectRatio="xMidYMid meet" scale so drag matches cursor 1:1
+    const scale = Math.min(rect.width / vbW, rect.height / vbH);
+    const dxWorld = scale > 0 ? dxPx / scale : 0;
+    const dyWorld = scale > 0 ? dyPx / scale : 0;
     setPan({
       x: dragRef.current.startPanX + dxWorld,
       y: dragRef.current.startPanY + dyWorld,

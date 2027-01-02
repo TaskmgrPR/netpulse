@@ -1,15 +1,12 @@
 //! NetPulse Shield — 100% Offline Local DNS Sinkhole & Suspicious-Site Blocker with Exact Hit Counter.
 //!
-//! PRIVACY & SAFETY GUARANTEES (v0.4.1 — All Frifra Audit Issues #1-#5, #7-#9, #11-#13 Resolved):
-//! - Never overwrites an existing pending `saved_dns_backup` and refuses re-capturing loopback/NetPulse DNS (#1).
-//! - Restores OS DNS cleanly on normal exit, tray quit, SIGINT/SIGTERM/SIGHUP (Linux), and Windows logoff/shutdown (#2).
-//! - Keeps the local DNS listener running if OS DNS restore fails so internet never goes dark (#3).
-//! - Preserves static IPv6 DNS servers on Windows even when IPv6 wasn't switched (#5).
-//! - Uses UTF-8 without BOM in PowerShell 5.1 and strips leading U+FEFF before JSON parsing (#7).
-//! - Supports `resolvectl` on systemd-resolved Linux setups and checks NetPulse marker before restoring `/etc/resolv.conf` (#9).
-//! - Replies `FORMERR` on unparseable DNS queries instead of forwarding unfiltered (#11).
-//! - Rejects public suffixes (`co.uk`, `com.pr`, etc.) and normalizes consistently on remove (#12).
-//! - Runs crash recovery asynchronously in `setup` via `spawn_blocking` instead of blocking startup (#13).
+//! PRIVACY & SAFETY GUARANTEES (v0.4.1 — All 28 Audit Issues #1-#28 Resolved):
+//! - Dual-stack UDP AND TCP `:53` listeners (`127.0.0.1:53` + `[::1]:53`) for truncated `TC=1` DNSSEC/TXT replies (#20).
+//! - Live NIC / Wi-Fi roaming watchdog updates upstream DNS and migrates OS DNS seamlessly (#21).
+//! - Separate IPv4 & best-effort IPv6 Windows adapter DNS switching so disabled `ms_tcpip6` never blocks activation (#19).
+//! - Single-instance + port-53 live check prevents a second launch from wiping an active Shield backup (#18).
+//! - Unprivileged Linux recovery marker lets desktop launches see `recoveryPending` after `sudo` crash (#25).
+//! - RFC 2308/8020 `NOERROR` NODATA for non-A/AAAA sinkholed queries (`HTTPS` qtype=65) + label-boundary brand tokens (#28).
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -18,7 +15,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 
 use crate::collectors::blocklist_data::{
@@ -36,6 +34,7 @@ const MAX_RECENT_EVENTS: usize = 200;
 const MAX_RECENT_QUERIES: usize = 80;
 const MAX_DOMAIN_HITS_ENTRIES: usize = 500;
 const MAX_CONCURRENT_UPSTREAM: usize = 64;
+const MAX_CONCURRENT_TCP: usize = 32;
 const DNS_BUF_SIZE: usize = 4096;
 
 const NETPULSE_RESOLV_MARKER: &str = "# Managed by NetPulse Shield";
@@ -43,7 +42,6 @@ const DOH_CANARY_DOMAIN: &str = "use-application-dns.net";
 
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Multi-label public suffixes rejected by `validate_domain` so users cannot accidentally block an entire country TLD (#12).
 const PUBLIC_SUFFIXES: &[&str] = &[
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
     "com.au", "net.au", "org.au", "edu.au", "gov.au",
@@ -150,7 +148,6 @@ pub fn bundled_domain_count() -> u32 {
         + ADULT_DOMAINS.len()) as u32
 }
 
-/// Shared normalizer for add & remove (issue #12).
 pub fn normalize_domain_input(raw: &str) -> String {
     let mut s = raw.trim().to_lowercase();
     if let Some(stripped) = s.strip_prefix("https://") {
@@ -167,7 +164,6 @@ pub fn normalize_domain_input(raw: &str) -> String {
     s.trim_end_matches('.').to_string()
 }
 
-/// Validates and normalizes a user-supplied domain (strict RFC 1123, rejects IPs, wildcards, localhost, and public suffixes #12).
 pub fn validate_domain(raw: &str) -> Result<String, String> {
     let s = normalize_domain_input(raw);
 
@@ -217,6 +213,29 @@ fn ends_with_domain(host: &str, suffix: &str) -> bool {
         && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
 }
 
+/// Issue #28: Match phishing brand tokens on DNS label / hyphen boundaries so `"multicloud.work"`
+/// does NOT false-positive on `"icloud"`, while `"icloud-verify.xyz"` or `"login.icloud.xyz"` DOES match!
+fn matches_brand_token(domain: &str, token: &str) -> bool {
+    for label in domain.split('.') {
+        if label == token {
+            return true;
+        }
+        if token.contains('-') {
+            // Hyphenated multi-word token: match on hyphen boundary inside the label
+            if label == token
+                || label.starts_with(&format!("{}-", token))
+                || label.ends_with(&format!("-{}", token))
+                || label.contains(&format!("-{}-", token))
+            {
+                return true;
+            }
+        } else if label.split('-').any(|seg| seg == token) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn match_domain_category(
     domain_lower: &str,
     categories: &ShieldCategories,
@@ -260,7 +279,9 @@ pub fn match_domain_category(
 
     if categories.scams_suspicious
         && HIGH_ABUSE_TLDS.iter().any(|tld| clean.ends_with(tld))
-        && PHISHING_BRAND_TOKENS.iter().any(|tok| clean.contains(tok))
+        && PHISHING_BRAND_TOKENS
+            .iter()
+            .any(|tok| matches_brand_token(clean, tok))
         && !LEGITIMATE_BRAND_SUFFIXES
             .iter()
             .any(|legit| ends_with_domain(clean, legit))
@@ -283,7 +304,6 @@ pub fn is_hostname_suspicious_passive(hostname: &str) -> bool {
     match_domain_category(&hostname.to_lowercase(), &defaults, empty, empty).is_some()
 }
 
-/// Runtime manager for NetPulse Shield.
 pub struct ShieldManager {
     pub state: RwLock<PersistedShieldState>,
     custom_set: RwLock<HashSet<String>>,
@@ -293,7 +313,6 @@ pub struct ShieldManager {
     total_queries_seen: AtomicU64,
     runtime: Mutex<Option<ShieldRuntime>>,
     toggle_lock: Mutex<()>,
-    /// Dedicated uncontended mutex ONLY for exit/signal DNS restoration (never touched by packet hot path!).
     exit_backup: StdMutex<Option<DnsBackup>>,
     dirty_stats: AtomicBool,
     state_was_corrupted: AtomicBool,
@@ -302,12 +321,13 @@ pub struct ShieldManager {
 struct ShieldRuntime {
     shutdown_tx: watch::Sender<bool>,
     upstream_dns: String,
+    upstream_addr: Arc<RwLock<SocketAddr>>,
     ipv6_protected: bool,
     active_backup: DnsBackup,
+    route_signature: String,
 }
 
 impl ShieldManager {
-    /// Non-blocking startup initialization (issue #13): reads local JSON only; crash DNS recovery runs async in `setup`.
     pub fn new_lazy() -> Self {
         let (persisted, was_corrupted) = storage::load_shield_state_checked();
         let custom_set: HashSet<String> = persisted.custom_domains.iter().cloned().collect();
@@ -328,7 +348,6 @@ impl ShieldManager {
         }
     }
 
-    /// Background startup initialization run from `setup`: loads local `.txt` blocklists & recovers orphaned DNS backups off the UI thread (#13).
     pub async fn run_startup_init(&self, app_handle: AppHandle) {
         if let Ok((domains, files)) =
             tokio::task::spawn_blocking(blocklist_data::load_local_blocklists).await
@@ -339,23 +358,30 @@ impl ShieldManager {
 
         let orphaned_backup = self.state.read().await.saved_dns_backup.clone();
         if let Some(backup) = orphaned_backup {
-            let b_clone = backup.clone();
-            let restored = tokio::task::spawn_blocking(move || restore_os_dns_blocking(&b_clone))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
+            // Issue #18 defense-in-depth: if `127.0.0.1:53` is ALREADY bound by a live instance,
+            // DO NOT restore OS DNS or clear `saved_dns_backup` behind its back!
+            let port_53_free = UdpSocket::bind(SHIELD_LISTEN_V4).await.is_ok();
+            if port_53_free {
+                let b_clone = backup.clone();
+                let restored =
+                    tokio::task::spawn_blocking(move || restore_os_dns_blocking(&b_clone))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
 
-            if restored.is_ok() {
-                if let Ok(mut eb) = self.exit_backup.lock() {
-                    *eb = None;
+                if restored.is_ok() {
+                    if let Ok(mut eb) = self.exit_backup.lock() {
+                        *eb = None;
+                    }
+                    let snapshot = {
+                        let mut st = self.state.write().await;
+                        st.saved_dns_backup = None;
+                        st.clone()
+                    };
+                    let _ =
+                        tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot))
+                            .await;
                 }
-                let snapshot = {
-                    let mut st = self.state.write().await;
-                    st.saved_dns_backup = None;
-                    st.clone()
-                };
-                let _ = tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot))
-                    .await;
             }
         }
 
@@ -368,7 +394,9 @@ impl ShieldManager {
         let rt = self.runtime.lock().await;
         let active = rt.is_some();
         let ipv6_protected = rt.as_ref().map(|r| r.ipv6_protected).unwrap_or(false);
-        let recovery_pending = !active && st.saved_dns_backup.is_some();
+        // Issue #25: Also check world-readable root recovery marker on Linux when launched unprivileged
+        let recovery_pending =
+            !active && (st.saved_dns_backup.is_some() || storage::has_root_recovery_marker());
         let upstream_dns = rt
             .as_ref()
             .map(|r| r.upstream_dns.clone())
@@ -496,8 +524,8 @@ impl ShieldManager {
             };
         }
 
-        // Issue #1: NEVER overwrite an existing unrecovered `saved_dns_backup`! Reuse it safely!
         let existing_backup = self.state.read().await.saved_dns_backup.clone();
+        let had_existing_backup = existing_backup.is_some();
         let mut backup = if let Some(prev) = existing_backup {
             prev
         } else {
@@ -518,6 +546,7 @@ impl ShieldManager {
             }
         };
 
+        // Bind UDP :53 FIRST
         let socket_v4 = match UdpSocket::bind(SHIELD_LISTEN_V4).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
@@ -530,10 +559,14 @@ impl ShieldManager {
                 };
             }
         };
-
         let socket_v6 = UdpSocket::bind(SHIELD_LISTEN_V6).await.ok().map(Arc::new);
-        let ipv6_bound = socket_v6.is_some();
-        backup.windows_v6_switched = ipv6_bound;
+
+        // Issue #20: Also bind TCP :53 listeners (IPv4 + best-effort IPv6) for truncated TC=1 DNS replies!
+        let tcp_v4 = TcpListener::bind(SHIELD_LISTEN_V4).await.ok().map(Arc::new);
+        let tcp_v6 = TcpListener::bind(SHIELD_LISTEN_V6).await.ok().map(Arc::new);
+
+        let want_v6 = socket_v6.is_some();
+        backup.windows_v6_switched = want_v6;
 
         let upstream_ip: Ipv4Addr = match backup.upstream_dns.parse::<Ipv4Addr>() {
             Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
@@ -545,18 +578,18 @@ impl ShieldManager {
                 };
             }
         };
-        let upstream_addr = SocketAddr::from((upstream_ip, 53));
+        let upstream_addr_shared = Arc::new(RwLock::new(SocketAddr::from((upstream_ip, 53))));
 
-        // Persist backup BEFORE switching OS DNS
         let snapshot_before = {
             let mut st = self.state.write().await;
             st.saved_dns_backup = Some(backup.clone());
             st.clone()
         };
-        let save_res = tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot_before))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
+        let save_res =
+            tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot_before))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
         if let Err(e) = save_res {
             return PolicyResult {
                 success: false,
@@ -567,28 +600,49 @@ impl ShieldManager {
             *eb = Some(backup.clone());
         }
 
+        // Issue #19: Apply IPv4 DNS (mandatory) + IPv6 DNS (best-effort if ms_tcpip6 enabled on NIC)
         let backup_clone = backup.clone();
         let switch_res = tokio::task::spawn_blocking(move || set_os_dns_to_loopback(&backup_clone))
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r);
 
-        if let Err(e) = switch_res {
-            // Only clear backup if we created a fresh one (don't wipe a pre-existing unrecovered backup!)
-            let snapshot_rb = {
-                let mut st = self.state.write().await;
-                st.saved_dns_backup = None;
-                st.clone()
-            };
-            let _ = tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot_rb)).await;
-            if let Ok(mut eb) = self.exit_backup.lock() {
-                *eb = None;
+        let ipv6_actually_protected = match switch_res {
+            Ok(v6_ok) => v6_ok,
+            Err(e) => {
+                if !had_existing_backup {
+                    let snapshot_rb = {
+                        let mut st = self.state.write().await;
+                        st.saved_dns_backup = None;
+                        st.clone()
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        storage::save_shield_state(&snapshot_rb)
+                    })
+                    .await;
+                    if let Ok(mut eb) = self.exit_backup.lock() {
+                        *eb = None;
+                    }
+                }
+                return PolicyResult {
+                    success: false,
+                    message: format!("No se pudo redirigir el DNS del sistema a NetPulse: {}", e),
+                };
             }
-            return PolicyResult {
-                success: false,
-                message: format!("No se pudo redirigir el DNS del sistema a NetPulse: {}", e),
-            };
+        };
+
+        backup.windows_v6_switched = ipv6_actually_protected;
+        {
+            let mut st = self.state.write().await;
+            st.saved_dns_backup = Some(backup.clone());
         }
+        if let Ok(mut eb) = self.exit_backup.lock() {
+            *eb = Some(backup.clone());
+        }
+
+        let route_signature = tokio::task::spawn_blocking(current_route_signature)
+            .await
+            .unwrap_or_default();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let upstream_dns = backup.upstream_dns.clone();
@@ -598,34 +652,58 @@ impl ShieldManager {
             *rt = Some(ShieldRuntime {
                 shutdown_tx,
                 upstream_dns: upstream_dns.clone(),
-                ipv6_protected: ipv6_bound,
+                upstream_addr: upstream_addr_shared.clone(),
+                ipv6_protected: ipv6_actually_protected,
                 active_backup: backup,
+                route_signature,
             });
         }
 
+        // Launch UDP IPv4 (primary loop with flusher + NIC roam watchdog)
         let manager_v4 = self.clone();
         let handle_v4 = app_handle.clone();
         let rx_v4 = shutdown_rx.clone();
+        let up_v4 = upstream_addr_shared.clone();
         tauri::async_runtime::spawn(async move {
-            run_dns_sinkhole_loop(socket_v4, upstream_addr, manager_v4, handle_v4, rx_v4, true)
-                .await;
+            run_dns_sinkhole_loop(socket_v4, up_v4, manager_v4, handle_v4, rx_v4, true).await;
         });
 
+        // Launch UDP IPv6 if bound
         if let Some(sock6) = socket_v6 {
             let manager_v6 = self.clone();
             let handle_v6 = app_handle.clone();
-            let rx_v6 = shutdown_rx;
+            let rx_v6 = shutdown_rx.clone();
+            let up_v6 = upstream_addr_shared.clone();
             tauri::async_runtime::spawn(async move {
-                run_dns_sinkhole_loop(sock6, upstream_addr, manager_v6, handle_v6, rx_v6, false)
-                    .await;
+                run_dns_sinkhole_loop(sock6, up_v6, manager_v6, handle_v6, rx_v6, false).await;
+            });
+        }
+
+        // Issue #20: Launch TCP :53 listeners (IPv4 + IPv6)
+        if let Some(listener4) = tcp_v4 {
+            let m = self.clone();
+            let h = app_handle.clone();
+            let rx = shutdown_rx.clone();
+            let up = upstream_addr_shared.clone();
+            tauri::async_runtime::spawn(async move {
+                run_dns_tcp_sinkhole_loop(listener4, up, m, h, rx).await;
+            });
+        }
+        if let Some(listener6) = tcp_v6 {
+            let m = self.clone();
+            let h = app_handle.clone();
+            let rx = shutdown_rx;
+            let up = upstream_addr_shared;
+            tauri::async_runtime::spawn(async move {
+                run_dns_tcp_sinkhole_loop(listener6, up, m, h, rx).await;
             });
         }
 
         PolicyResult {
             success: true,
             message: format!(
-                "NetPulse Shield activo ({} · upstream {}). Consultas sospechosas bloqueadas y contadas en vivo.",
-                if ipv6_bound {
+                "NetPulse Shield activo ({} · UDP+TCP · upstream {}). Consultas sospechosas bloqueadas y contadas en vivo.",
+                if ipv6_actually_protected {
                     "IPv4 + IPv6"
                 } else {
                     "IPv4 127.0.0.1:53"
@@ -635,8 +713,82 @@ impl ShieldManager {
         }
     }
 
-    /// Issue #3: Restore OS DNS FIRST while keeping the runtime listener alive; if restore fails,
-    /// NEVER shut down the listener so the user does not lose internet connectivity!
+    /// Issue #21: Detects Wi-Fi / Ethernet NIC switches while Shield is active, restores the old NIC,
+    /// switches the new NIC to loopback, and updates `upstream_addr` atomically without DNS blackout!
+    async fn check_nic_roam_if_needed(&self, app_handle: &AppHandle) {
+        let Ok(new_sig) = tokio::task::spawn_blocking(current_route_signature).await else {
+            return;
+        };
+        if new_sig.is_empty() || new_sig.ends_with("|0.0.0.0") {
+            return;
+        }
+
+        let (changed, old_backup, up_arc) = {
+            let rt_guard = self.runtime.lock().await;
+            let Some(ref rt) = *rt_guard else {
+                return;
+            };
+            if rt.route_signature == new_sig {
+                return;
+            }
+            (true, rt.active_backup.clone(), rt.upstream_addr.clone())
+        };
+        if !changed {
+            return;
+        }
+
+        // Restore old NIC cleanly, then detect & configure the newly active NIC
+        let _ = tokio::task::spawn_blocking(move || restore_os_dns_blocking(&old_backup)).await;
+        let Ok(Ok(mut new_backup)) = tokio::task::spawn_blocking(detect_os_dns_backup).await else {
+            return;
+        };
+        let Ok(new_up_ip) = new_backup.upstream_dns.parse::<Ipv4Addr>() else {
+            return;
+        };
+        if new_up_ip.is_loopback() || new_up_ip.is_unspecified() {
+            return;
+        }
+
+        new_backup.windows_v6_switched = {
+            self.runtime
+                .lock()
+                .await
+                .as_ref()
+                .map(|r| r.ipv6_protected)
+                .unwrap_or(false)
+        };
+        let nb_clone = new_backup.clone();
+        let Ok(Ok(v6_ok)) =
+            tokio::task::spawn_blocking(move || set_os_dns_to_loopback(&nb_clone)).await
+        else {
+            return;
+        };
+        new_backup.windows_v6_switched = v6_ok;
+
+        *up_arc.write().await = SocketAddr::from((new_up_ip, 53));
+        {
+            let mut rt_guard = self.runtime.lock().await;
+            if let Some(ref mut rt) = *rt_guard {
+                rt.upstream_dns = new_backup.upstream_dns.clone();
+                rt.ipv6_protected = v6_ok;
+                rt.active_backup = new_backup.clone();
+                rt.route_signature = new_sig;
+            }
+        }
+        if let Ok(mut eb) = self.exit_backup.lock() {
+            *eb = Some(new_backup.clone());
+        }
+        let snapshot = {
+            let mut st = self.state.write().await;
+            st.saved_dns_backup = Some(new_backup);
+            st.clone()
+        };
+        let _ = tokio::task::spawn_blocking(move || storage::save_shield_state(&snapshot)).await;
+
+        let st = self.status(None).await;
+        let _ = app_handle.emit("netpulse://shield-status", &st);
+    }
+
     async fn disable_inner(&self) -> PolicyResult {
         let backup_opt = {
             let rt_guard = self.runtime.lock().await;
@@ -655,7 +807,6 @@ impl ShieldManager {
                     .and_then(|r| r);
 
             if let Err(e) = restore_res {
-                // Keep listener running! Do NOT take runtime or send shutdown!
                 return PolicyResult {
                     success: false,
                     message: format!(
@@ -665,7 +816,6 @@ impl ShieldManager {
                 };
             }
 
-            // Restore succeeded — NOW stop the listener and clear backup cleanly
             if let Some(rt) = self.runtime.lock().await.take() {
                 let _ = rt.shutdown_tx.send(true);
             }
@@ -691,7 +841,6 @@ impl ShieldManager {
         }
     }
 
-    /// Synchronous, uncontended cleanup invoked on exit / tray Quit / SIGTERM / SIGHUP / Windows shutdown (#2).
     pub fn restore_dns_on_exit_sync(&self) {
         let backup = self
             .exit_backup
@@ -757,7 +906,6 @@ impl ShieldManager {
         Ok(domain)
     }
 
-    /// Issue #12: Uses the same `normalize_domain_input` as `add_custom_domain` so trailing dots/URLs match cleanly.
     pub async fn remove_custom_domain(&self, raw: &str) -> Result<(), String> {
         let target = normalize_domain_input(raw);
         let snapshot = {
@@ -862,6 +1010,36 @@ impl ShieldManager {
         }
     }
 
+    async fn evaluate_dns_packet(&self, packet: &[u8]) -> DnsDecision {
+        let Some(q) = parse_dns_question(packet) else {
+            return DnsDecision::ReplyNow(build_formerr_reply(packet));
+        };
+
+        if q.domain == DOH_CANARY_DOMAIN {
+            return DnsDecision::ReplyNow(build_nxdomain_reply(packet, q.question_end));
+        }
+
+        let matched_cat = {
+            let st = self.state.read().await;
+            let custom = self.custom_set.read().await;
+            let imported = self.imported_set.read().await;
+            match_domain_category(&q.domain, &st.categories, &custom, &imported)
+        };
+        let qtype_str = qtype_label(q.qtype);
+
+        if let Some(cat) = matched_cat {
+            let reply = build_sinkhole_reply(packet, q.question_end, q.qtype);
+            self.record_blocked_hit(&q.domain, cat, qtype_str).await;
+            self.record_query_feed(&q.domain, qtype_str, true, Some(cat))
+                .await;
+            return DnsDecision::BlockedReply(reply);
+        }
+
+        self.record_query_feed(&q.domain, qtype_str, false, None)
+            .await;
+        DnsDecision::Forward
+    }
+
     async fn record_query_feed(
         &self,
         domain: &str,
@@ -958,9 +1136,15 @@ impl ShieldManager {
     }
 }
 
+enum DnsDecision {
+    ReplyNow(Vec<u8>),
+    BlockedReply(Vec<u8>),
+    Forward,
+}
+
 async fn run_dns_sinkhole_loop(
     socket: Arc<UdpSocket>,
-    upstream_addr: SocketAddr,
+    upstream_addr: Arc<RwLock<SocketAddr>>,
     manager: Arc<ShieldManager>,
     app_handle: AppHandle,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -985,6 +1169,7 @@ async fn run_dns_sinkhole_loop(
             }
             _ = flush_tick.tick(), if run_flusher => {
                 manager.flush_dirty_if_needed().await;
+                manager.check_nic_roam_if_needed(&app_handle).await;
             }
             _ = ui_tick.tick(), if pending_ui_emit => {
                 pending_ui_emit = false;
@@ -1001,56 +1186,33 @@ async fn run_dns_sinkhole_loop(
                 }
                 let packet = buf[..len].to_vec();
 
-                // Issue #11: Reply FORMERR on unparseable DNS queries instead of forwarding unfiltered!
-                let Some(q) = parse_dns_question(&packet) else {
-                    let reply = build_formerr_reply(&packet);
-                    let _ = socket.send_to(&reply, peer).await;
-                    continue;
-                };
-
-                if q.domain == DOH_CANARY_DOMAIN {
-                    let reply = build_nxdomain_reply(&packet, q.question_end);
-                    let _ = socket.send_to(&reply, peer).await;
-                    continue;
-                }
-
-                let matched_cat = {
-                    let st = manager.state.read().await;
-                    let custom = manager.custom_set.read().await;
-                    let imported = manager.imported_set.read().await;
-                    match_domain_category(&q.domain, &st.categories, &custom, &imported)
-                };
-                let qtype_str = qtype_label(q.qtype);
-
-                if let Some(cat) = matched_cat {
-                    let reply = build_sinkhole_reply(&packet, q.question_end, q.qtype);
-                    let _ = socket.send_to(&reply, peer).await;
-
-                    manager.record_blocked_hit(&q.domain, cat, qtype_str).await;
-                    manager
-                        .record_query_feed(&q.domain, qtype_str, true, Some(cat))
-                        .await;
-                    if last_ui_emit.elapsed() >= Duration::from_millis(250) {
-                        last_ui_emit = Instant::now();
-                        pending_ui_emit = false;
-                        let snapshot_status = manager.status(None).await;
-                        let _ = app_handle.emit("netpulse://shield-status", &snapshot_status);
-                    } else {
-                        pending_ui_emit = true;
+                match manager.evaluate_dns_packet(&packet).await {
+                    DnsDecision::ReplyNow(reply) => {
+                        let _ = socket.send_to(&reply, peer).await;
+                        continue;
                     }
-                    continue;
-                }
-
-                manager
-                    .record_query_feed(&q.domain, qtype_str, false, None)
-                    .await;
-                if last_ui_emit.elapsed() >= Duration::from_millis(400) {
-                    last_ui_emit = Instant::now();
-                    pending_ui_emit = false;
-                    let snapshot_status = manager.status(None).await;
-                    let _ = app_handle.emit("netpulse://shield-status", &snapshot_status);
-                } else {
-                    pending_ui_emit = true;
+                    DnsDecision::BlockedReply(reply) => {
+                        let _ = socket.send_to(&reply, peer).await;
+                        if last_ui_emit.elapsed() >= Duration::from_millis(250) {
+                            last_ui_emit = Instant::now();
+                            pending_ui_emit = false;
+                            let snapshot_status = manager.status(None).await;
+                            let _ = app_handle.emit("netpulse://shield-status", &snapshot_status);
+                        } else {
+                            pending_ui_emit = true;
+                        }
+                        continue;
+                    }
+                    DnsDecision::Forward => {
+                        if last_ui_emit.elapsed() >= Duration::from_millis(400) {
+                            last_ui_emit = Instant::now();
+                            pending_ui_emit = false;
+                            let snapshot_status = manager.status(None).await;
+                            let _ = app_handle.emit("netpulse://shield-status", &snapshot_status);
+                        } else {
+                            pending_ui_emit = true;
+                        }
+                    }
                 }
 
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
@@ -1058,10 +1220,11 @@ async fn run_dns_sinkhole_loop(
                 };
                 let sock_reply = socket.clone();
                 let txid = [packet[0], packet[1]];
+                let target_up = *upstream_addr.read().await;
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Ok(up_sock) = UdpSocket::bind("0.0.0.0:0").await {
-                        if up_sock.connect(upstream_addr).await.is_ok()
+                        if up_sock.connect(target_up).await.is_ok()
                             && up_sock.send(&packet).await.is_ok()
                         {
                             let mut up_buf = vec![0u8; DNS_BUF_SIZE];
@@ -1085,6 +1248,125 @@ async fn run_dns_sinkhole_loop(
             }
         }
     }
+}
+
+/// Issue #20: RFC 1035 TCP `:53` DNS sinkhole & forwarder so truncated (`TC=1`) DNSSEC/TXT replies succeed!
+async fn run_dns_tcp_sinkhole_loop(
+    listener: Arc<TcpListener>,
+    upstream_addr: Arc<RwLock<SocketAddr>>,
+    manager: Arc<ShieldManager>,
+    app_handle: AppHandle,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP));
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accept_res = listener.accept() => {
+                let Ok((mut stream, _peer)) = accept_res else {
+                    continue;
+                };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let mgr = manager.clone();
+                let up_lock = upstream_addr.clone();
+                let handle = app_handle.clone();
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut len_buf = [0u8; 2];
+                    if tokio::time::timeout(
+                        Duration::from_millis(2500),
+                        stream.read_exact(&mut len_buf),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                    let msg_len = u16::from_be_bytes(len_buf) as usize;
+                    if msg_len < 12 || msg_len > 16384 {
+                        return;
+                    }
+                    let mut packet = vec![0u8; msg_len];
+                    if tokio::time::timeout(
+                        Duration::from_millis(2500),
+                        stream.read_exact(&mut packet),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                    if (packet[2] & 0x80) != 0 {
+                        return;
+                    }
+
+                    match mgr.evaluate_dns_packet(&packet).await {
+                        DnsDecision::ReplyNow(reply) => {
+                            let _ = write_tcp_dns_frame(&mut stream, &reply).await;
+                        }
+                        DnsDecision::BlockedReply(reply) => {
+                            let _ = write_tcp_dns_frame(&mut stream, &reply).await;
+                            let st = mgr.status(None).await;
+                            let _ = handle.emit("netpulse://shield-status", &st);
+                        }
+                        DnsDecision::Forward => {
+                            let target_up = *up_lock.read().await;
+                            let txid = [packet[0], packet[1]];
+                            if let Ok(Ok(mut up_stream)) = tokio::time::timeout(
+                                Duration::from_millis(2500),
+                                TcpStream::connect(target_up),
+                            )
+                            .await
+                            {
+                                if write_tcp_dns_frame(&mut up_stream, &packet).await.is_ok() {
+                                    let mut rlen_buf = [0u8; 2];
+                                    if tokio::time::timeout(
+                                        Duration::from_millis(2500),
+                                        up_stream.read_exact(&mut rlen_buf),
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        let rlen = u16::from_be_bytes(rlen_buf) as usize;
+                                        if (12..=65535).contains(&rlen) {
+                                            let mut rbuf = vec![0u8; rlen];
+                                            if tokio::time::timeout(
+                                                Duration::from_millis(2500),
+                                                up_stream.read_exact(&mut rbuf),
+                                            )
+                                            .await
+                                            .is_ok()
+                                                && rbuf[0] == txid[0]
+                                                && rbuf[1] == txid[1]
+                                                && (rbuf[2] & 0x80) != 0
+                                            {
+                                                let _ = write_tcp_dns_frame(&mut stream, &rbuf).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn write_tcp_dns_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
+    let len = payload.len().min(u16::MAX as usize) as u16;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&payload[..len as usize]).await?;
+    Ok(())
 }
 
 struct ParsedDnsQuestion {
@@ -1161,11 +1443,11 @@ fn build_formerr_reply(req: &[u8]) -> Vec<u8> {
         req[0],
         req[1],
         0x80 | rd,
-        0x81, // RA=1, RCODE=1 (FORMERR)
-        0, 0, // QDCOUNT=0
-        0, 0, // ANCOUNT=0
-        0, 0, // NSCOUNT=0
-        0, 0, // ARCOUNT=0
+        0x81,
+        0, 0,
+        0, 0,
+        0, 0,
+        0, 0,
     ]
 }
 
@@ -1175,7 +1457,7 @@ fn build_nxdomain_reply(req: &[u8], question_end: usize) -> Vec<u8> {
     out.push(req[1]);
     let rd = req[2] & 0x01;
     out.push(0x84 | rd);
-    out.push(0x83); // RA=1, RCODE=3 (NXDOMAIN)
+    out.push(0x83);
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -1184,6 +1466,8 @@ fn build_nxdomain_reply(req: &[u8], question_end: usize) -> Vec<u8> {
     out
 }
 
+/// Issue #28: Returns RFC 2308/8020 consistent `NOERROR` (RCODE=0) for all sinkholed qtypes:
+/// `0.0.0.0` / `::` for `A`/`AAAA`, and clean `NODATA` (`ANCOUNT=0`) for `HTTPS`/other qtypes!
 fn build_sinkhole_reply(req: &[u8], question_end: usize, qtype: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(question_end + 32);
     out.push(req[0]);
@@ -1193,7 +1477,7 @@ fn build_sinkhole_reply(req: &[u8], question_end: usize, qtype: u16) -> Vec<u8> 
     let is_a_or_aaaa = qtype == 1 || qtype == 28;
 
     out.push(0x84 | rd);
-    out.push(if is_a_or_aaaa { 0x80 } else { 0x83 });
+    out.push(0x80); // RA=1, RCODE=0 (NOERROR for both A/AAAA sinkhole and NODATA for HTTPS/etc.)
 
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&(if is_a_or_aaaa { 1u16 } else { 0u16 }).to_be_bytes());
@@ -1239,8 +1523,13 @@ fn build_test_dns_query(domain: &str) -> Vec<u8> {
 }
 
 // ============================================================================
-// Platform OS DNS Detection, Switching, Cache Flush & Restoration
+// Platform OS DNS Detection, Switching, Cache Flush, Route Signature & Restore
 // ============================================================================
+
+fn current_route_signature() -> String {
+    let id = crate::collectors::get_host_identity();
+    format!("{}|{}", id.interface_name, id.gateway_ip)
+}
 
 fn flush_os_dns_cache_best_effort() {
     #[cfg(target_os = "windows")]
@@ -1284,7 +1573,6 @@ fn detect_os_dns_backup() -> Result<DnsBackup, String> {
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    // Issue #7: UTF8Encoding($false) prevents PowerShell 5.1 from emitting a UTF-8 BOM
     const DETECT_SCRIPT: &str = r#"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
 if (-not $route) { exit 1 }
@@ -1349,7 +1637,6 @@ if ($adapter -and $adapter.InterfaceGuid) {
         return Err("No se encontró interfaz de red activa con ruta predeterminada.".to_string());
     }
 
-    // Issue #7: Also defensively strip leading UTF-8 BOM if present
     let clean_stdout = output
         .stdout
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
@@ -1357,7 +1644,6 @@ if ($adapter -and $adapter.InterfaceGuid) {
     let info: WinDnsInfo =
         serde_json::from_slice(clean_stdout).map_err(|e| format!("JSON DNS inválido: {}", e))?;
 
-    // Issue #1: Refuse capturing loopback (`127.0.0.1`) as the "original" DNS!
     let raw_v4: Vec<Ipv4Addr> = info
         .servers4_csv
         .split(',')
@@ -1415,8 +1701,10 @@ if ($adapter -and $adapter.InterfaceGuid) {
     })
 }
 
+/// Issue #19: Applies IPv4 (`127.0.0.1`) and IPv6 (`::1`) in SEPARATE calls so disabling IPv6 (`ms_tcpip6`)
+/// on the NIC never aborts Shield activation. Returns `Ok(ipv6_actually_protected)`.
 #[cfg(target_os = "windows")]
-fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<(), String> {
+fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<bool, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
@@ -1426,36 +1714,52 @@ fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<(), String> {
         .ok_or_else(|| "Falta el índice de interfaz de Windows.".to_string())?;
     let ps = trusted_powershell_path()?;
 
-    let script = if backup.windows_v6_switched {
-        format!(
-            "Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @('127.0.0.1','::1'); Clear-DnsClientCache",
-            if_index
-        )
-    } else {
-        format!(
-            "Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @('127.0.0.1'); Clear-DnsClientCache",
-            if_index
-        )
-    };
-
-    let status = Command::new(ps)
+    // Step 1 (mandatory): Apply IPv4 DNS -> 127.0.0.1
+    let script_v4 = format!(
+        "Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @('127.0.0.1'); Clear-DnsClientCache",
+        if_index
+    );
+    let status_v4 = Command::new(&ps)
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            &script,
+            &script_v4,
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|e| e.to_string())?;
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err("Set-DnsClientServerAddress devolvió error (requiere Administrador).".to_string())
+    if !status_v4.success() {
+        return Err("Set-DnsClientServerAddress IPv4 devolvió error (requiere Administrador).".to_string());
     }
+
+    // Step 2 (best-effort): Apply IPv6 DNS -> ::1 ONLY if ms_tcpip6 is enabled on this NIC
+    if !backup.windows_v6_switched {
+        return Ok(false);
+    }
+
+    let script_v6 = format!(
+        "$b = Get-NetAdapterBinding -InterfaceIndex {} -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue; if ($b -and $b.Enabled) {{ Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @('::1') -ErrorAction Stop; Clear-DnsClientCache; exit 0 }} else {{ exit 2 }}",
+        if_index, if_index
+    );
+    let v6_ok = Command::new(&ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script_v6,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    Ok(v6_ok)
 }
 
 #[cfg(target_os = "windows")]
@@ -1486,28 +1790,26 @@ fn restore_os_dns_blocking(backup: &DnsBackup) -> Result<(), String> {
         .map(|ip| format!("'{}'", ip))
         .collect();
 
-    // Issue #5: `-ResetServerAddresses` resets BOTH IPv4 and IPv6, so ALWAYS restore static IPv6 when `!windows_v6_was_dhcp`!
-    let mut combined_static: Vec<String> = Vec::new();
-    if !backup.windows_was_dhcp {
-        combined_static.extend(validated_v4);
-    }
-    if !backup.windows_v6_was_dhcp {
-        combined_static.extend(validated_v6);
-    }
-
-    let script = if combined_static.is_empty() {
-        format!(
-            "Set-DnsClientServerAddress -InterfaceIndex {} -ResetServerAddresses; Clear-DnsClientCache",
-            if_index
-        )
-    } else {
-        format!(
-            "Set-DnsClientServerAddress -InterfaceIndex {} -ResetServerAddresses; Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @({}); Clear-DnsClientCache",
+    // Separate reset + IPv4 restore + best-effort IPv6 restore (issues #5 & #19)
+    let mut script = format!(
+        "Set-DnsClientServerAddress -InterfaceIndex {} -ResetServerAddresses;",
+        if_index
+    );
+    if !backup.windows_was_dhcp && !validated_v4.is_empty() {
+        script.push_str(&format!(
+            " Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @({});",
             if_index,
+            validated_v4.join(",")
+        ));
+    }
+    if !backup.windows_v6_was_dhcp && !validated_v6.is_empty() {
+        script.push_str(&format!(
+            " try {{ Set-DnsClientServerAddress -InterfaceIndex {} -ServerAddresses @({}) -ErrorAction SilentlyContinue }} catch {{}};",
             if_index,
-            combined_static.join(",")
-        )
-    };
+            validated_v6.join(",")
+        ));
+    }
+    script.push_str(" Clear-DnsClientCache");
 
     let status = Command::new(ps)
         .args([
@@ -1598,7 +1900,6 @@ fn detect_os_dns_backup() -> Result<DnsBackup, String> {
     let original = std::fs::read_to_string("/etc/resolv.conf")
         .map_err(|e| format!("No se pudo leer /etc/resolv.conf: {}", e))?;
 
-    // Issue #1: Refuse capturing a `/etc/resolv.conf` that already carries NetPulse's own marker!
     if original.contains(NETPULSE_RESOLV_MARKER) {
         return Err(
             "/etc/resolv.conf ya tiene el marcador de NetPulse Shield (posible cierre inesperado previo). Restaura /etc/resolv.conf antes de activar."
@@ -1606,7 +1907,6 @@ fn detect_os_dns_backup() -> Result<DnsBackup, String> {
         );
     }
 
-    // Issue #9: Prefer `resolvectl` when systemd-resolved is active (works with nss-resolve & NetworkManager!)
     let resolvectl_link = detect_resolvectl_active_link();
 
     let upstream_dns = extract_non_loopback_nameserver(&original)
@@ -1652,11 +1952,10 @@ fn detect_os_dns_backup() -> Result<DnsBackup, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<(), String> {
+fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<bool, String> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
-    // Issue #9: Configure systemd-resolved cleanly via `resolvectl` without touching `/etc/resolv.conf` symlink!
     if let Some(ref link) = backup.linux_resolvectl_link {
         let bin = resolve_linux_binary("resolvectl")
             .ok_or_else(|| "No se encontró resolvectl en el sistema.".to_string())?;
@@ -1672,7 +1971,7 @@ fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<(), String> {
             .unwrap_or(false);
         if dns_ok && dom_ok {
             let _ = Command::new(&bin).arg("flush-caches").status();
-            return Ok(());
+            return Ok(backup.windows_v6_switched);
         }
         let _ = Command::new(&bin).args(["revert", link]).status();
         return Err(format!(
@@ -1691,7 +1990,7 @@ fn set_os_dns_to_loopback(backup: &DnsBackup) -> Result<(), String> {
     std::fs::write("/etc/resolv.conf", content)
         .map_err(|e| format!("No se pudo escribir /etc/resolv.conf (requiere sudo): {}", e))?;
     let _ = std::fs::set_permissions("/etc/resolv.conf", std::fs::Permissions::from_mode(0o644));
-    Ok(())
+    Ok(backup.windows_v6_switched)
 }
 
 #[cfg(target_os = "linux")]
@@ -1713,7 +2012,6 @@ fn restore_os_dns_blocking(backup: &DnsBackup) -> Result<(), String> {
         return Err(format!("resolvectl revert {} falló.", link));
     }
 
-    // Issue #9: Only overwrite `/etc/resolv.conf` if it still carries NetPulse's marker (don't clobber NetworkManager!)
     let current = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     if !current.contains(NETPULSE_RESOLV_MARKER) {
         return Ok(());
@@ -1742,7 +2040,7 @@ fn detect_os_dns_backup() -> Result<DnsBackup, String> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn set_os_dns_to_loopback(_backup: &DnsBackup) -> Result<(), String> {
+fn set_os_dns_to_loopback(_backup: &DnsBackup) -> Result<bool, String> {
     Err("Plataforma no soportada para DNS Shield.".to_string())
 }
 

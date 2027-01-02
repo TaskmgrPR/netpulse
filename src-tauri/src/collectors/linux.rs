@@ -600,10 +600,6 @@ pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesRes
                 if !l.starts_with("-A ") {
                     continue;
                 }
-                if !l.contains("-j DROP") && !l.contains("-j REJECT") {
-                    continue;
-                }
-
                 let tokens = split_iptables_tokens(l);
                 let chain = tokens.get(1).map(|s| s.as_str()).unwrap_or("OTHER");
                 let direction = match chain {
@@ -612,30 +608,78 @@ pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesRes
                     _ => "both",
                 };
 
-                let mut remote_ip: Option<String> = None;
+                // Issue #24: Parse `-j`/`--jump`, `!` negations, and `-s` vs `-d` accurately from tokens!
+                let mut jump_target: Option<String> = None;
+                let mut src_ip: Option<String> = None;
+                let mut dst_ip: Option<String> = None;
                 let mut proto = "ANY".to_string();
                 let mut comment: Option<String> = None;
+                let mut negated = false;
 
                 let mut i = 2usize;
-                while i + 1 < tokens.len() {
-                    match tokens[i].as_str() {
-                        "-d" | "-s" => {
-                            remote_ip = Some(tokens[i + 1].clone());
+                while i < tokens.len() {
+                    let tok = tokens[i].as_str();
+                    if tok == "!" {
+                        negated = true;
+                        i += 1;
+                        continue;
+                    }
+                    match tok {
+                        "-j" | "--jump" if i + 1 < tokens.len() => {
+                            jump_target = Some(tokens[i + 1].clone());
+                            negated = false;
                             i += 2;
                         }
-                        "-p" => {
-                            proto = tokens[i + 1].to_uppercase();
+                        "-s" | "--source" if i + 1 < tokens.len() => {
+                            let val = if negated {
+                                format!("! {}", tokens[i + 1])
+                            } else {
+                                tokens[i + 1].clone()
+                            };
+                            src_ip = Some(val);
+                            negated = false;
                             i += 2;
                         }
-                        "--comment" => {
+                        "-d" | "--destination" if i + 1 < tokens.len() => {
+                            let val = if negated {
+                                format!("! {}", tokens[i + 1])
+                            } else {
+                                tokens[i + 1].clone()
+                            };
+                            dst_ip = Some(val);
+                            negated = false;
+                            i += 2;
+                        }
+                        "-p" | "--protocol" if i + 1 < tokens.len() => {
+                            proto = if negated {
+                                format!("! {}", tokens[i + 1].to_uppercase())
+                            } else {
+                                tokens[i + 1].to_uppercase()
+                            };
+                            negated = false;
+                            i += 2;
+                        }
+                        "--comment" if i + 1 < tokens.len() => {
                             comment = Some(tokens[i + 1].clone());
+                            negated = false;
                             i += 2;
                         }
                         _ => {
+                            negated = false;
                             i += 1;
                         }
                     }
                 }
+
+                if !matches!(jump_target.as_deref(), Some("DROP") | Some("REJECT")) {
+                    continue;
+                }
+
+                let remote_ip = match chain {
+                    "OUTPUT" => dst_ip.or(src_ip),
+                    "INPUT" => src_ip.or(dst_ip),
+                    _ => dst_ip.or(src_ip),
+                };
 
                 let is_netpulse = comment
                     .as_deref()

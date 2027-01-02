@@ -212,7 +212,20 @@ impl TelemetryEngine {
                 .map(|p| p.exe_path.clone())
                 .unwrap_or_else(|| proc_name.clone());
 
-            let app_id = format!("app:{}", proc_name.to_lowercase());
+            // Issue #22: Key app_id by canonical exe_path hash so two binaries sharing a basename
+            // (e.g. different python.exe venvs or a spoofed Downloads\chrome.exe) never collide in known_apps!
+            let app_id = if exe_path.contains('\\') || exe_path.contains('/') {
+                let canon_key = std::fs::canonicalize(&exe_path)
+                    .map(|p| {
+                        let s = p.to_string_lossy();
+                        s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string()
+                    })
+                    .unwrap_or_else(|_| exe_path.clone());
+                let short_hash = &crate::collectors::firewall::rule_hash_hex(&canon_key)[..8];
+                format!("app:{}:{}", proc_name.to_lowercase(), short_hash)
+            } else {
+                format!("app:{}", proc_name.to_lowercase())
+            };
             let app_policy = app_policies
                 .get(&app_id)
                 .cloned()
