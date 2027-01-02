@@ -20,7 +20,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 
 use crate::collectors::blocklist_data::{
-    self, ADULT_DOMAINS, MALWARE_PHISHING_DOMAINS, SCAMS_SUSPICIOUS_DOMAINS, TRACKER_DOMAINS,
+    self, CompactDomainSet, ADULT_DOMAINS, MALWARE_PHISHING_DOMAINS, SCAMS_SUSPICIOUS_DOMAINS,
+    TRACKER_DOMAINS,
 };
 use crate::collectors::storage::{self, DnsBackup, PersistedShieldState};
 use crate::models::{
@@ -242,7 +243,7 @@ pub fn match_domain_category(
     domain_lower: &str,
     categories: &ShieldCategories,
     custom_domains: &HashSet<String>,
-    imported_domains: &HashSet<String>,
+    imported_domains: &CompactDomainSet,
 ) -> Option<&'static str> {
     let clean = domain_lower.trim_end_matches('.');
     if clean.is_empty() {
@@ -295,21 +296,29 @@ pub fn match_domain_category(
 }
 
 pub fn is_hostname_suspicious_passive(hostname: &str) -> bool {
-    static EMPTY: OnceLock<HashSet<String>> = OnceLock::new();
-    let empty = EMPTY.get_or_init(HashSet::new);
+    static EMPTY_CUSTOM: OnceLock<HashSet<String>> = OnceLock::new();
+    static EMPTY_IMPORTED: OnceLock<CompactDomainSet> = OnceLock::new();
+    let empty_custom = EMPTY_CUSTOM.get_or_init(HashSet::new);
+    let empty_imported = EMPTY_IMPORTED.get_or_init(CompactDomainSet::empty);
     let defaults = ShieldCategories {
         malware_phishing: true,
         scams_suspicious: true,
         trackers: false,
         adult: false,
     };
-    match_domain_category(&hostname.to_lowercase(), &defaults, empty, empty).is_some()
+    match_domain_category(
+        &hostname.to_lowercase(),
+        &defaults,
+        empty_custom,
+        empty_imported,
+    )
+    .is_some()
 }
 
 pub struct ShieldManager {
     pub state: RwLock<PersistedShieldState>,
     custom_set: RwLock<HashSet<String>>,
-    imported_set: RwLock<HashSet<String>>,
+    imported_set: RwLock<CompactDomainSet>,
     imported_file_count: AtomicU32,
     recent_queries: RwLock<VecDeque<ShieldQueryEvent>>,
     dns_cache: RwLock<HashMap<(String, u16), (Vec<u8>, Instant)>>,
@@ -341,7 +350,7 @@ impl ShieldManager {
         Self {
             state: RwLock::new(persisted),
             custom_set: RwLock::new(custom_set),
-            imported_set: RwLock::new(HashSet::new()),
+            imported_set: RwLock::new(CompactDomainSet::empty()),
             imported_file_count: AtomicU32::new(0),
             recent_queries: RwLock::new(VecDeque::with_capacity(MAX_RECENT_QUERIES)),
             dns_cache: RwLock::new(HashMap::with_capacity(512)),
@@ -2374,19 +2383,20 @@ mod tests {
     fn brand_token_heuristic_respects_label_boundaries() {
         let cats = ShieldCategories::default();
         let empty = HashSet::new();
+        let empty_imp = CompactDomainSet::empty();
         // Issue #28: "multicloud.work" must NOT false-positive on "icloud"
         assert_eq!(
-            match_domain_category("multicloud.work", &cats, &empty, &empty),
+            match_domain_category("multicloud.work", &cats, &empty, &empty_imp),
             None
         );
         // Real phishing lookalike on high-abuse TLD SHOULD match
         assert_eq!(
-            match_domain_category("icloud-verify.xyz", &cats, &empty, &empty),
+            match_domain_category("icloud-verify.xyz", &cats, &empty, &empty_imp),
             Some("scams_suspicious")
         );
         // Real brand domain must NEVER match
         assert_eq!(
-            match_domain_category("www.icloud.com", &cats, &empty, &empty),
+            match_domain_category("www.icloud.com", &cats, &empty, &empty_imp),
             None
         );
     }
@@ -2396,22 +2406,22 @@ mod tests {
         let cats = ShieldCategories::default();
         let mut custom = HashSet::new();
         custom.insert("weird-site.xyz".to_string());
-        let empty = HashSet::new();
+        let empty_imp = CompactDomainSet::empty();
 
         assert_eq!(
-            match_domain_category("sub.acscdn.com", &cats, &custom, &empty),
+            match_domain_category("sub.acscdn.com", &cats, &custom, &empty_imp),
             Some("scams_suspicious")
         );
         assert_eq!(
-            match_domain_category("s10.histats.com", &cats, &custom, &empty),
+            match_domain_category("s10.histats.com", &cats, &custom, &empty_imp),
             Some("trackers")
         );
         assert_eq!(
-            match_domain_category("static.cloudflareinsights.com", &cats, &custom, &empty),
+            match_domain_category("static.cloudflareinsights.com", &cats, &custom, &empty_imp),
             Some("trackers")
         );
         assert_eq!(
-            match_domain_category("cdn.weird-site.xyz", &cats, &custom, &empty),
+            match_domain_category("cdn.weird-site.xyz", &cats, &custom, &empty_imp),
             Some("custom")
         );
     }
@@ -2460,10 +2470,11 @@ mod tests {
             adult: true,
         };
         let custom = HashSet::new();
-        let mut imported = HashSet::new();
-        for i in 0..500 {
-            imported.insert(format!("spam-domain-{}.example.test", i));
-        }
+        let imported = CompactDomainSet::from_vec(
+            (0..500)
+                .map(|i| format!("spam-domain-{}.example.test", i))
+                .collect(),
+        );
 
         let mut blocked = 0usize;
         for i in 0..1500 {

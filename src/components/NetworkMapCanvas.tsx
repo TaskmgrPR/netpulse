@@ -522,23 +522,69 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
   const showLabelsRef = useRef(showLabels);
   showLabelsRef.current = showLabels;
 
-  // High-DPI 60fps Canvas Render Loop with frame-rate-independent exponential smoothing
+  // Adaptive High-DPI Canvas Render Loop:
+  // - Pauses completely when window is hidden / minimized to tray (0% GPU)
+  // - Runs 60fps during drag/pan/zoom interactions and 30fps during passive monitoring
+  // - Zero shadowBlur / per-frame gradient allocations to keep WebView2 GPU & VRAM minimal
   useEffect(() => {
     let rafId = 0;
     let lastFrameMs = performance.now();
+    let lastDrawMs = 0;
+    let isVisible = !document.hidden;
+
+    let cachedBgW = 0;
+    let cachedBgH = 0;
+    let cachedBgGrad: CanvasGradient | null = null;
+    let cachedGridPattern: CanvasPattern | null = null;
+    let cachedGridSpacing = 0;
+
+    const getGridPattern = (ctx: CanvasRenderingContext2D, spacing: number) => {
+      const rounded = Math.max(18, Math.min(96, Math.round(spacing)));
+      if (cachedGridPattern && Math.abs(rounded - cachedGridSpacing) < 2) {
+        return cachedGridPattern;
+      }
+      const tile = document.createElement("canvas");
+      tile.width = rounded;
+      tile.height = rounded;
+      const tctx = tile.getContext("2d");
+      if (!tctx) return null;
+      tctx.fillStyle = "rgba(148, 163, 184, 0.085)";
+      tctx.fillRect(0, 0, 1.5, 1.5);
+      cachedGridSpacing = rounded;
+      cachedGridPattern = ctx.createPattern(tile, "repeat");
+      return cachedGridPattern;
+    };
 
     const render = (timeMs: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (timeMs - lastFrameMs) / 1000));
+      if (!isVisible) {
+        rafId = 0;
+        return;
+      }
+
+      const cam = cameraRef.current;
+      const isInteracting =
+        dragRef.current.mode !== "none" ||
+        Math.abs(cam.targetX - cam.x) > 0.4 ||
+        Math.abs(cam.targetY - cam.y) > 0.4 ||
+        Math.abs(cam.targetZoom - cam.zoom) > 0.004;
+
+      // Throttle passive monitoring to ~30fps (~33ms); full 60fps while interacting
+      if (!isInteracting && timeMs - lastDrawMs < 32) {
+        rafId = requestAnimationFrame(render);
+        return;
+      }
+      lastDrawMs = timeMs;
+
+      const dt = Math.min(0.06, Math.max(0.001, (timeMs - lastFrameMs) / 1000));
       lastFrameMs = timeMs;
 
-      // Smooth interpolation factors (consistent across 60Hz / 120Hz / 144Hz monitors)
+      // Smooth interpolation factors (consistent across 30/60/120/144Hz)
       const posK = 1 - Math.exp(-8.5 * dt);
       const camK = 1 - Math.exp(-14 * dt);
       const alphaK = 1 - Math.exp(-6.5 * dt);
       const bpsK = 1 - Math.exp(-5 * dt);
 
       // Update camera damping
-      const cam = cameraRef.current;
       cam.x += (cam.targetX - cam.x) * camK;
       cam.y += (cam.targetY - cam.y) * camK;
       cam.zoom += (cam.targetZoom - cam.zoom) * camK;
@@ -570,7 +616,8 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         return;
       }
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      // Cap DPR at 1.5 to save ~44% GPU backing-store VRAM on HiDPI displays while staying crisp
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const width = container.clientWidth;
       const height = container.clientHeight;
 
@@ -579,7 +626,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         canvas.height = Math.floor(height * dpr);
       }
 
-      const ctx = canvas.getContext("2d");
+      const ctx = canvas.getContext("2d", { alpha: false });
       if (!ctx) {
         rafId = requestAnimationFrame(render);
         return;
@@ -588,35 +635,42 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       ctx.save();
       ctx.scale(dpr, dpr);
 
-      // Deep obsidian radial backdrop
-      const bgGrad = ctx.createRadialGradient(
-        width * 0.5,
-        height * 0.48,
-        30,
-        width * 0.5,
-        height * 0.48,
-        Math.max(width, height) * 0.72
-      );
-      bgGrad.addColorStop(0, "#0C1322");
-      bgGrad.addColorStop(0.55, "#080C15");
-      bgGrad.addColorStop(1, "#05070C");
-      ctx.fillStyle = bgGrad;
+      // Cached deep obsidian radial backdrop (rebuilt only on resize)
+      if (!cachedBgGrad || cachedBgW !== width || cachedBgH !== height) {
+        cachedBgW = width;
+        cachedBgH = height;
+        const g = ctx.createRadialGradient(
+          width * 0.5,
+          height * 0.48,
+          30,
+          width * 0.5,
+          height * 0.48,
+          Math.max(width, height) * 0.72
+        );
+        g.addColorStop(0, "#0C1322");
+        g.addColorStop(0.55, "#080C15");
+        g.addColorStop(1, "#05070C");
+        cachedBgGrad = g;
+      }
+      ctx.fillStyle = cachedBgGrad;
       ctx.fillRect(0, 0, width, height);
 
       const cx = width / 2 + cam.x;
       const cy = height / 2 + cam.y;
       const zoom = cam.zoom;
 
-      // Subtle tactical dot grid
+      // Single-draw-call tactical dot grid via cached CanvasPattern
       const gridSpacing = 44 * zoom;
-      if (gridSpacing > 14) {
-        const offsetX = ((cx % gridSpacing) + gridSpacing) % gridSpacing;
-        const offsetY = ((cy % gridSpacing) + gridSpacing) % gridSpacing;
-        ctx.fillStyle = "rgba(148, 163, 184, 0.085)";
-        for (let gx = offsetX; gx < width; gx += gridSpacing) {
-          for (let gy = offsetY; gy < height; gy += gridSpacing) {
-            ctx.fillRect(gx, gy, 1.3, 1.3);
-          }
+      if (gridSpacing > 16) {
+        const pat = getGridPattern(ctx, gridSpacing);
+        if (pat) {
+          const offsetX = ((cx % cachedGridSpacing) + cachedGridSpacing) % cachedGridSpacing;
+          const offsetY = ((cy % cachedGridSpacing) + cachedGridSpacing) % cachedGridSpacing;
+          ctx.save();
+          ctx.translate(offsetX, offsetY);
+          ctx.fillStyle = pat;
+          ctx.fillRect(-offsetX, -offsetY, width + cachedGridSpacing, height + cachedGridSpacing);
+          ctx.restore();
         }
       }
 
@@ -711,11 +765,14 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           ctx.strokeStyle = isHighlighted
             ? "rgba(129, 140, 248, 0.58)"
             : "rgba(129, 140, 248, 0.25)";
+        } else if (e.kind === "core-app") {
+          ctx.strokeStyle = isHighlighted
+            ? "rgba(16, 185, 129, 0.52)"
+            : "rgba(16, 185, 129, 0.22)";
         } else {
-          const grad = ctx.createLinearGradient(from.x, from.y, to.x, to.y);
-          grad.addColorStop(0, "rgba(16, 185, 129, 0.45)");
-          grad.addColorStop(1, "rgba(34, 211, 238, 0.65)");
-          ctx.strokeStyle = grad;
+          ctx.strokeStyle = isHighlighted
+            ? "rgba(34, 211, 238, 0.56)"
+            : "rgba(34, 211, 238, 0.22)";
         }
         ctx.lineWidth = isHighlighted && focusId ? thickness + 0.7 : thickness;
         ctx.stroke();
@@ -736,14 +793,16 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
               2 * (1 - uDown) * uDown * cpy +
               uDown * uDown * to.y;
 
-            const packetColor = e.kind === "lan" ? "#A5B4FC" : "#22D3EE";
+            // Lightweight 2-pass halo (avoids expensive Skia shadowBlur GPU render targets)
             ctx.beginPath();
-            ctx.arc(px, py, 3.1, 0, Math.PI * 2);
-            ctx.fillStyle = packetColor;
-            ctx.shadowColor = packetColor;
-            ctx.shadowBlur = 10;
+            ctx.arc(px, py, 6.2, 0, Math.PI * 2);
+            ctx.fillStyle = e.kind === "lan" ? "rgba(165, 180, 252, 0.24)" : "rgba(34, 211, 238, 0.24)";
             ctx.fill();
-            ctx.shadowBlur = 0;
+
+            ctx.beginPath();
+            ctx.arc(px, py, 2.9, 0, Math.PI * 2);
+            ctx.fillStyle = e.kind === "lan" ? "#A5B4FC" : "#22D3EE";
+            ctx.fill();
           }
 
           if (e.txBps > 6_000) {
@@ -758,18 +817,20 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
               uUp * uUp * to.y;
 
             ctx.beginPath();
-            ctx.arc(ux, uy, 2.5, 0, Math.PI * 2);
-            ctx.fillStyle = "#10B981";
-            ctx.shadowColor = "#10B981";
-            ctx.shadowBlur = 8;
+            ctx.arc(ux, uy, 5.2, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(16, 185, 129, 0.24)";
             ctx.fill();
-            ctx.shadowBlur = 0;
+
+            ctx.beginPath();
+            ctx.arc(ux, uy, 2.4, 0, Math.PI * 2);
+            ctx.fillStyle = "#10B981";
+            ctx.fill();
           }
         }
         ctx.restore();
       }
 
-      // Draw Nodes smoothly
+      // Draw Nodes smoothly (zero per-node GPU gradient allocations)
       for (const n of animMap.values()) {
         const isFocused = n.id === focusId;
         const isSelected = n.id === selectedIdRef.current;
@@ -780,15 +841,12 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         ctx.save();
         ctx.globalAlpha = alpha;
 
-        // Ambient glow scales subtly with smoothed throughput
-        const activityBoost = Math.min(8, Math.log10(n.displayBps + 10) * 1.1);
-        const glowRadius = n.radius + (isFocused || isSelected ? 18 : 10 + activityBoost);
-        const halo = ctx.createRadialGradient(n.x, n.y, n.radius * 0.3, n.x, n.y, glowRadius);
-        halo.addColorStop(0, `${n.accent}44`);
-        halo.addColorStop(1, `${n.accent}00`);
-        ctx.fillStyle = halo;
+        // Ambient glow halo using cheap concentric alpha circles
+        const activityBoost = Math.min(7, Math.log10(n.displayBps + 10) * 1.0);
+        const glowRadius = n.radius + (isFocused || isSelected ? 14 : 7 + activityBoost);
         ctx.beginPath();
         ctx.arc(n.x, n.y, glowRadius, 0, Math.PI * 2);
+        ctx.fillStyle = `${n.accent}18`;
         ctx.fill();
 
         ctx.beginPath();
@@ -805,15 +863,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
         }
 
-        const fillGrad = ctx.createLinearGradient(
-          n.x - n.radius,
-          n.y - n.radius,
-          n.x + n.radius,
-          n.y + n.radius
-        );
-        fillGrad.addColorStop(0, "#151F33");
-        fillGrad.addColorStop(1, "#090E1A");
-        ctx.fillStyle = fillGrad;
+        ctx.fillStyle = isFocused || isSelected ? "#132038" : "#0D1526";
         ctx.fill();
 
         ctx.lineWidth = isSelected || isFocused ? 2.6 : 1.7;
@@ -871,8 +921,26 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       rafId = requestAnimationFrame(render);
     };
 
-    rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
+    const handleVisibility = () => {
+      isVisible = !document.hidden;
+      if (isVisible && rafId === 0) {
+        lastFrameMs = performance.now();
+        lastDrawMs = 0;
+        rafId = requestAnimationFrame(render);
+      } else if (!isVisible && rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    if (isVisible) {
+      rafId = requestAnimationFrame(render);
+    }
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+    };
   }, []);
 
   const screenToWorld = (clientX: number, clientY: number) => {

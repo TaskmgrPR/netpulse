@@ -6,7 +6,6 @@
 //! (Existing files in legacy `NetPulse\blocklists` are migrated automatically on first launch.)
 //! Accepted formats: hosts (`0.0.0.0 domain`), AdGuard/EasyList (`||domain^`), or plain domain per line.
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,6 +15,81 @@ use crate::collectors::storage;
 
 const MAX_IMPORTED_DOMAINS: usize = 1_500_000;
 const MAX_SINGLE_FILE_BYTES: u64 = 30 * 1024 * 1024; // 30 MB cap per local file
+
+/// Memory-compact immutable sorted domain set backed by a single contiguous UTF-8 byte arena
+/// (`Box<[u8]>`) + `u32` offsets (`Box<[u32]>`).
+/// Holds 1,000,000+ domains in ~22 MB of RAM (vs ~115 MB for `HashSet<String>`) with zero
+/// per-string heap fragmentation and O(log N) (~150ns) lock-free lookup.
+#[derive(Debug, Default)]
+pub struct CompactDomainSet {
+    data: Box<[u8]>,
+    offsets: Box<[u32]>,
+}
+
+impl CompactDomainSet {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn from_vec(mut domains: Vec<String>) -> Self {
+        if domains.is_empty() {
+            return Self::empty();
+        }
+        domains.sort_unstable();
+        domains.dedup();
+        if domains.len() > MAX_IMPORTED_DOMAINS {
+            domains.truncate(MAX_IMPORTED_DOMAINS);
+        }
+
+        let total_bytes: usize = domains.iter().map(|d| d.len()).sum();
+        if total_bytes > u32::MAX as usize {
+            return Self::empty();
+        }
+
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut offsets = Vec::with_capacity(domains.len() + 1);
+        offsets.push(0u32);
+
+        for d in domains {
+            data.extend_from_slice(d.as_bytes());
+            offsets.push(data.len() as u32);
+        }
+
+        Self {
+            data: data.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn contains(&self, domain: &str) -> bool {
+        let n = self.len();
+        if n == 0 {
+            return false;
+        }
+        let needle = domain.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let start = self.offsets[mid] as usize;
+            let end = self.offsets[mid + 1] as usize;
+            match self.data[start..end].cmp(needle) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+}
 
 pub const MALWARE_PHISHING_DOMAINS: &[&str] = &[
     "malware-test.netpulse.local",
@@ -717,17 +791,18 @@ pub fn blocklists_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Loads user-placed local offline blocklist files (`.txt`, `.list`, `.hosts`) from `blocklists/`.
-/// Safely skips symlinks, oversized files (>20MB), comments, and invalid domains.
-pub fn load_local_blocklists() -> (HashSet<String>, u32) {
-    let mut domains = HashSet::new();
+/// Loads user-placed local offline blocklist files (`.txt`, `.list`, `.hosts`) from `blocklists/`
+/// into a memory-compact `CompactDomainSet`.
+/// Safely skips symlinks, oversized files (>30MB), HTML pages, comments, and invalid domains.
+pub fn load_local_blocklists() -> (CompactDomainSet, u32) {
+    let mut raw_domains: Vec<String> = Vec::new();
     let mut file_count = 0u32;
 
     let Some(dir) = blocklists_dir() else {
-        return (domains, 0);
+        return (CompactDomainSet::empty(), 0);
     };
     let Ok(entries) = fs::read_dir(&dir) else {
-        return (domains, 0);
+        return (CompactDomainSet::empty(), 0);
     };
 
     for entry in entries.flatten() {
@@ -751,9 +826,6 @@ pub fn load_local_blocklists() -> (HashSet<String>, u32) {
         let mut looks_like_html = false;
 
         for line in reader.lines().map_while(Result::ok) {
-            if domains.len() >= MAX_IMPORTED_DOMAINS {
-                break;
-            }
             if !checked_header {
                 let trimmed_hdr = line.trim().trim_start_matches('\u{FEFF}').to_ascii_lowercase();
                 if !trimmed_hdr.is_empty() {
@@ -765,7 +837,15 @@ pub fn load_local_blocklists() -> (HashSet<String>, u32) {
                 }
             }
             if let Some(dom) = parse_blocklist_line(&line) {
-                domains.insert(dom);
+                raw_domains.push(dom);
+                // Keep temporary Vec bounded even if multiple massive files overlap
+                if raw_domains.len() >= MAX_IMPORTED_DOMAINS.saturating_add(250_000) {
+                    raw_domains.sort_unstable();
+                    raw_domains.dedup();
+                    if raw_domains.len() >= MAX_IMPORTED_DOMAINS {
+                        break;
+                    }
+                }
             }
         }
         if looks_like_html {
@@ -778,12 +858,17 @@ pub fn load_local_blocklists() -> (HashSet<String>, u32) {
                 fname
             ));
         }
-        if domains.len() >= MAX_IMPORTED_DOMAINS {
+
+        // Deduplicate after each file to keep peak RAM low
+        raw_domains.sort_unstable();
+        raw_domains.dedup();
+        if raw_domains.len() >= MAX_IMPORTED_DOMAINS {
+            raw_domains.truncate(MAX_IMPORTED_DOMAINS);
             break;
         }
     }
 
-    (domains, file_count)
+    (CompactDomainSet::from_vec(raw_domains), file_count)
 }
 
 fn is_allowed_blocklist_file(path: &Path) -> bool {
@@ -862,6 +947,29 @@ mod tests {
         assert_eq!(parse_blocklist_line("! adblock header"), None);
         assert_eq!(parse_blocklist_line("@@||allowed.example.com^"), None);
         assert_eq!(parse_blocklist_line("0.0.0.0 localhost"), None);
+    }
+
+    #[test]
+    fn compact_domain_set_lookup_and_dedup() {
+        let empty = CompactDomainSet::empty();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(!empty.contains("pornhub.com"));
+
+        let set = CompactDomainSet::from_vec(vec![
+            "xvideos.com".to_string(),
+            "pornhub.com".to_string(),
+            "pornhub.com".to_string(),
+            "acscdn.com".to_string(),
+            "z.example.org".to_string(),
+        ]);
+        assert_eq!(set.len(), 4);
+        assert!(set.contains("acscdn.com"));
+        assert!(set.contains("pornhub.com"));
+        assert!(set.contains("xvideos.com"));
+        assert!(set.contains("z.example.org"));
+        assert!(!set.contains("github.com"));
+        assert!(!set.contains("pornhub"));
     }
 
     #[test]
