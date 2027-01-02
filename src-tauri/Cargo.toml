@@ -1,6 +1,6 @@
 [package]
 name = "lumenvein"
-version = "0.7.1"
+version = "0.7.2"
 description = "LumenVein — Private Real-Time Desktop Network Map (Windows & Linux)"
 authors = ["TaskmgrPR"]
 edition = "2021"

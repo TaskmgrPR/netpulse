@@ -124,7 +124,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="flex items-center gap-1.5">
               <LumenVeinWordmark className="h-[15px] w-auto" />
               <span className="text-[9px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/60">
-                v0.7.1
+                v0.7.2
               </span>
             </div>
             <div className="text-[10px] text-slate-400 mt-1 truncate">{t.tagline}</div>
