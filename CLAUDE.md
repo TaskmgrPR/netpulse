@@ -1,28 +1,28 @@
-# CLAUDE.md — Guía de Colaboración para Claude (Backend Rust: Windows & Linux)
+# CLAUDE.md — Guía del Backend Nativo en Rust (Windows & Linux)
 
-¡Hola Claude! Este proyecto (**NetPulse**) se desarrolla en colaboración entre **Gemini** (Frontend / UI / Network Map en `src/`) y **Claude** (Backend nativo multiplataforma en `src-tauri/`).
+Guía de arquitectura y mantenimiento del backend nativo de **NetPulse** en `src-tauri/` (actualizado a `v0.6.0`).
 
-## Tu Alcance (Ownership — Windows & Linux)
-Los dispatchers en `src-tauri/src/collectors/` ya delegan por `#[cfg(target_os = "windows")]` y `#[cfg(target_os = "linux")]`. Tus dos archivos clave son:
+## Estructura de Módulos (`src-tauri/src/`)
+Los dispatchers en `src-tauri/src/collectors/` delegan por `#[cfg(target_os = "windows")]` y `#[cfg(target_os = "linux")]`:
 
-### 1. Windows (`src-tauri/src/collectors/windows.rs`)
-- **Conexiones + Procesos:** `GetExtendedTcpTable` / `GetExtendedUdpTable` (IPv4/IPv6) + `QueryFullProcessImageNameW` (con caché por PID).
-- **Ancho de banda por proceso:** sesión ETW `Microsoft-Windows-Kernel-Network` (requiere Administrador; sin Admin devolver `engineMode: "partial"` y `etwActive: false`).
-- **LAN Discovery:** `GetIpNetTable2` + `GetAdaptersAddresses` + fabricante MAC (OUI).
-- **Firewall:** reglas Windows Firewall (`INetFwPolicy2` o `netsh advfirewall`) con prefijo `NetPulse_`.
+### 1. Windows (`collectors/windows.rs` + `collectors/etw.rs`)
+- **Conexiones + Procesos (`windows.rs`):** `GetExtendedTcpTable` + `GetExtendedUdpTable` (IPv4/IPv6) con bounds checking estricto, buffers alineados `u64`, `OwnedHandle` RAII y `QueryFullProcessImageNameW`.
+- **Tráfico exacto por socket (`etw.rs`):** sesión dedicada `NetPulseEtwNet` (`EVENT_TRACE_SYSTEM_LOGGER_MODE` + `EVENT_TRACE_FLAG_NETWORK_TCPIP`) para eventos kernel `TcpIp`/`UdpIp` IPv4/IPv6 cuando corre elevado (`etwActive: true`), con limpieza garantizada (`ControlTraceW(EVENT_TRACE_CONTROL_STOP)`) en todos los hooks de salida y fallback automático a NIC + I/O sin elevación.
+- **LAN Discovery (`windows.rs`):** `GetIpNetTable` + `GetIpForwardTable` + barrido `/24` acotado + fabricante MAC (`oui.rs`).
+- **Firewall nativo (`windows.rs`):** 100% COM API (`INetFwPolicy2` / `INetFwRule` / `INetFwRules` / `IEnumVARIANT` con `ComGuard` RAII — cero `netsh.exe` ni `powershell.exe`), prefijo `NetPulse_`, canonicalización de rutas, protección de binarios críticos y rollback atómico.
 
-### 2. Linux (`src-tauri/src/collectors/linux.rs`)
-- **Conexiones + Procesos:** `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp`, `/proc/net/udp6` (o `netlink` SOCK_DIAG) + mapeo socket inode → PID vía `/proc/<pid>/fd/*` y `/proc/<pid>/exe`.
-- **Ancho de banda:** tráfico real por interfaz/proceso (`/proc/net/dev`, `AF_PACKET` o eBPF con `CAP_NET_RAW` / root; fallback limpio a modo `partial` sin root).
-- **LAN Discovery:** `/proc/net/arp` o `ip neigh show` + gateway vía `/proc/net/route` + MAC OUI.
-- **Firewall:** tabla dedicada en `nftables` (`inet netpulse`) o `iptables` (requiere root / `pkexec`).
+### 2. Linux (`collectors/linux.rs`)
+- **Conexiones + Procesos:** `/proc/net/{tcp,tcp6,udp,udp6}` + mapeo socket inode → PID vía `/proc/<pid>/fd/*` y `/proc/<pid>/exe`.
+- **Ancho de banda:** contadores reales de interfaz (`/proc/net/dev`) + ponderación por `/proc/<pid>/io` (eBPF por socket en roadmap).
+- **LAN Discovery:** `/proc/net/arp` + `/proc/net/route` + barrido `/24` acotado + MAC OUI.
+- **Firewall nativo:** `nftables` (`table inet netpulse`, IPv4 + IPv6, borrado exacto por handle, rollback atómico y parser `parse_nft_ruleset`) con fallback y limpieza automática de `iptables`/`ip6tables` (solo bloqueo por IP remota).
 
-### 3. Compartido (`src-tauri/src/collectors/geoip.rs` + `src-tauri/src/lib.rs`)
-- **GeoIP local + rDNS:** soporte para `GeoLite2-City.mmdb` y `GeoLite2-ASN.mmdb` con caché async en memoria.
-- **Loop de 1 Hz (`lib.rs`):** emitir `netpulse://snapshot` y `netpulse://alert` respetando `CONTRACT.md`.
+### 3. Compartido (`engine.rs`, `lib.rs`, `collectors/geoip.rs`, `collectors/shield.rs`, `collectors/blocklist_data.rs`, `collectors/storage.rs`)
+- **GeoIP 100% offline (`geoip.rs`):** `maxminddb` opcional (`GeoLite2-City.mmdb` / `GeoLite2-ASN.mmdb`) + base embebida IPv4/IPv6 + worker rDNS acotado. **Prohibido** añadir llamadas HTTP externas para GeoIP.
+- **NetPulse Shield (`shield.rs` + `blocklist_data.rs`):** DNS Sinkhole dual-stack UDP + TCP `:53`, cargador local `.txt`/`.hosts`/AdGuard, canary anti-DoH, roaming de NIC/Wi-Fi y restauración crash-safe.
+- **Motor 1 Hz y Tray (`engine.rs` + `lib.rs`):** emite `netpulse://snapshot`, `netpulse://alert` y `netpulse://engine-status`, con `tauri-plugin-single-instance`, bandeja del sistema opt-in y hooks de limpieza al salir.
 
-## Reglas de Coordinación
-1. **Respeta `CONTRACT.md` y `src-tauri/src/models.rs`:** ambos sistemas operativos deben emitir exactamente el mismo JSON `camelCase`.
-2. **Mantén la compilación cruzada limpia:** asegúrate de proteger todo crate/API específica de OS detrás de `#[cfg(target_os = "windows")]` o `#[cfg(target_os = "linux")]` para que **GitHub Actions CI (`windows-latest` y `ubuntu-22.04`)** siempre pase en verde.
-3. **No edites `src/components/*`** salvo petición explícita del usuario.
-4. **Actualiza `TASKS.md`** al completar cada módulo.
+## Reglas de Coordinación y Calidad
+1. **Respeta [`CONTRACT.md`](./CONTRACT.md) y `src-tauri/src/models.rs`:** ambos sistemas operativos deben emitir exactamente el mismo JSON `camelCase`.
+2. **Compilación cruzada y tests:** protege toda API específica de OS con `#[cfg(target_os = "windows")]` o `#[cfg(target_os = "linux")]` y añade tests unitarios en `#[cfg(test)]` para que **GitHub Actions CI (`cargo check` + `cargo test --lib` en `windows-latest` y `ubuntu-22.04`)** pase siempre en verde.
+3. **Actualiza [`TASKS.md`](./TASKS.md) y [`README.md`](./README.md)** al completar cambios estructurales para mantener la documentación sincronizada con el código.
