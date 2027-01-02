@@ -1,17 +1,18 @@
-//! Hardened native Windows telemetry & firewall collector (Win32 IP Helper IPv4/IPv6 + Windows Firewall).
+//! Hardened native Windows telemetry & firewall collector (Win32 IP Helper IPv4/IPv6 + Native COM Firewall API).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
+use windows::core::{Interface, BSTR, HRESULT, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    VARIANT_TRUE,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetBestInterface, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2,
     GetIpForwardTable, GetIpNetTable, MIB_IF_TABLE2, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE,
@@ -20,13 +21,23 @@ use windows::Win32::NetworkManagement::IpHelper::{
     MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::NetworkManagement::WindowsFirewall::{
+    INetFwPolicy2, INetFwRule, INetFwRules, NetFwPolicy2, NetFwRule, NET_FW_ACTION_BLOCK,
+    NET_FW_IP_PROTOCOL_ANY, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIRECTION, NET_FW_RULE_DIR_IN,
+    NET_FW_RULE_DIR_OUT,
+};
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessIoCounters, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, IO_COUNTERS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::System::Variant::VARIANT;
 
 use crate::collectors::oui;
 use crate::collectors::types::{
@@ -36,8 +47,8 @@ use crate::models::{
     ConnectionState, FirewallPolicy, LanDeviceNode, LanScanResult, PolicyResult, TransportProtocol,
 };
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_FFI_RETRIES: usize = 4;
+const HRESULT_FILE_NOT_FOUND: HRESULT = HRESULT(0x8007_0002u32 as i32);
 static LAN_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// RAII guard for Win32 HANDLE so handles never leak on early returns or panics.
@@ -400,7 +411,7 @@ fn collect_tcp_v6(out: &mut Vec<RawSocket>) {
         }
         if ret != NO_ERROR.0 {
             crate::collectors::record_warning(format!(
-                "Windows GetExtendedTcpTable (IPv4) devolvió código {}.",
+                "Windows GetExtendedTcpTable (IPv6) devolvió código {}.",
                 ret
             ));
             return;
@@ -841,14 +852,131 @@ pub async fn scan_lan_now() -> Result<LanScanResult, String> {
     })
 }
 
-/// Resolves trusted `%SystemRoot%\System32\netsh.exe` explicitly (prevents CWE-426 PATH hijacking).
-fn trusted_netsh_path() -> Option<PathBuf> {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let candidate = PathBuf::from(sys_root).join("System32").join("netsh.exe");
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
+/// RAII guard for COM apartment initialization (handles `S_OK`, `S_FALSE`, and `RPC_E_CHANGED_MODE`).
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_mta() -> Result<Self, String> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if hr == S_OK || hr == S_FALSE {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                // Thread is already initialized (e.g. STA); safe to invoke COM without calling CoUninitialize.
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                Err(format!(
+                    "CoInitializeEx falló al inicializar COM (0x{:08X}).",
+                    hr.0 as u32
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Opens the native Windows Defender Firewall COM policy rules collection (`INetFwPolicy2::Rules`).
+/// Zero external subprocesses (`netsh.exe` / `powershell.exe`) are ever spawned.
+fn open_fw_rules() -> Result<(ComGuard, INetFwRules), String> {
+    let guard = ComGuard::init_mta()?;
+    unsafe {
+        let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)
+            .map_err(|e| format!("No se pudo abrir INetFwPolicy2 (Windows Firewall COM): {}", e))?;
+        let rules = policy
+            .Rules()
+            .map_err(|e| format!("No se pudo obtener la colección INetFwRules: {}", e))?;
+        Ok((guard, rules))
+    }
+}
+
+/// Deletes every Windows Firewall rule matching `rule_name` via native COM (`INetFwRules::Remove`).
+fn com_delete_rule_if_present(rules: &INetFwRules, rule_name: &str) -> Result<(), String> {
+    let name_bstr = BSTR::from(rule_name);
+    unsafe {
+        for _ in 0..8 {
+            match rules.Item(&name_bstr) {
+                Ok(_) => {
+                    rules.Remove(&name_bstr).map_err(|e| {
+                        format!("COM Remove falló para regla '{}': {}", rule_name, e)
+                    })?;
+                }
+                Err(e) if e.code() == HRESULT_FILE_NOT_FOUND => return Ok(()),
+                Err(e) => {
+                    return Err(format!(
+                        "COM Item falló verificando regla '{}': {}",
+                        rule_name, e
+                    ))
+                }
+            }
+        }
+        match rules.Item(&name_bstr) {
+            Err(e) if e.code() == HRESULT_FILE_NOT_FOUND => Ok(()),
+            _ => Err(format!(
+                "La regla '{}' persistió en Windows Firewall después de eliminarla.",
+                rule_name
+            )),
+        }
+    }
+}
+
+/// Creates a native Windows Defender Firewall BLOCK rule via COM (`INetFwRule` + `INetFwRules::Add`).
+fn com_add_block_rule(
+    rules: &INetFwRules,
+    rule_name: &str,
+    direction: NET_FW_RULE_DIRECTION,
+    program: Option<&str>,
+    remote_ip: Option<&str>,
+) -> Result<(), String> {
+    unsafe {
+        let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_ALL)
+            .map_err(|e| format!("No se pudo crear instancia INetFwRule: {}", e))?;
+
+        rule.SetName(&BSTR::from(rule_name))
+            .map_err(|e| format!("SetName falló: {}", e))?;
+        rule.SetDescription(&BSTR::from("Managed by NetPulse (native COM Firewall API)"))
+            .map_err(|e| format!("SetDescription falló: {}", e))?;
+        rule.SetGrouping(&BSTR::from("NetPulse"))
+            .map_err(|e| format!("SetGrouping falló: {}", e))?;
+        rule.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0)
+            .map_err(|e| format!("SetProtocol falló: {}", e))?;
+        rule.SetDirection(direction)
+            .map_err(|e| format!("SetDirection falló: {}", e))?;
+        rule.SetAction(NET_FW_ACTION_BLOCK)
+            .map_err(|e| format!("SetAction falló: {}", e))?;
+        rule.SetProfiles(NET_FW_PROFILE2_ALL.0)
+            .map_err(|e| format!("SetProfiles falló: {}", e))?;
+
+        if let Some(prog) = program {
+            rule.SetApplicationName(&BSTR::from(prog))
+                .map_err(|e| format!("SetApplicationName falló: {}", e))?;
+        }
+        if let Some(ip) = remote_ip {
+            rule.SetRemoteAddresses(&BSTR::from(ip))
+                .map_err(|e| format!("SetRemoteAddresses falló: {}", e))?;
+        }
+
+        rule.SetEnabled(VARIANT_TRUE)
+            .map_err(|e| format!("SetEnabled falló: {}", e))?;
+
+        rules
+            .Add(&rule)
+            .map_err(|e| format!("INetFwRules::Add falló para '{}': {}", rule_name, e))?;
+        Ok(())
     }
 }
 
@@ -951,15 +1079,13 @@ pub async fn apply_app_policy(
     let exe_owned = exe_path.to_string();
 
     tokio::task::spawn_blocking(move || {
-        let Some(netsh) = trusted_netsh_path() else {
-            return PolicyResult {
-                success: false,
-                message: "No se encontró %SystemRoot%\\System32\\netsh.exe.".to_string(),
-            };
-        };
-
         let validated_exe = match validate_local_exe_path(&exe_owned) {
             Ok(p) => p,
+            Err(msg) => return PolicyResult { success: false, message: msg },
+        };
+
+        let (_com, rules) = match open_fw_rules() {
+            Ok(pair) => pair,
             Err(msg) => return PolicyResult { success: false, message: msg },
         };
 
@@ -969,83 +1095,70 @@ pub async fn apply_app_policy(
 
         match policy {
             FirewallPolicy::Block => {
-                let _ = delete_rule_if_present(&netsh, &rule_out);
-                let _ = delete_rule_if_present(&netsh, &rule_in);
+                let _ = com_delete_rule_if_present(&rules, &rule_out);
+                let _ = com_delete_rule_if_present(&rules, &rule_in);
 
-                let out_ok = run_netsh(
-                    &netsh,
-                    &[
-                        "advfirewall",
-                        "firewall",
-                        "add",
-                        "rule",
-                        &format!("name={}", rule_out),
-                        "dir=out",
-                        "action=block",
-                        &format!("program={}", validated_exe),
-                        "enable=yes",
-                    ],
-                );
-                if !out_ok {
+                if let Err(err) = com_add_block_rule(
+                    &rules,
+                    &rule_out,
+                    NET_FW_RULE_DIR_OUT,
+                    Some(&validated_exe),
+                    None,
+                ) {
                     return PolicyResult {
                         success: false,
                         message: format!(
-                            "Error al crear regla saliente en Windows Firewall para {}",
-                            validated_exe
+                            "Error al crear regla saliente (COM) para {}: {}",
+                            validated_exe, err
                         ),
                     };
                 }
 
-                let in_ok = run_netsh(
-                    &netsh,
-                    &[
-                        "advfirewall",
-                        "firewall",
-                        "add",
-                        "rule",
-                        &format!("name={}", rule_in),
-                        "dir=in",
-                        "action=block",
-                        &format!("program={}", validated_exe),
-                        "enable=yes",
-                    ],
-                );
-                if !in_ok {
+                if let Err(err) = com_add_block_rule(
+                    &rules,
+                    &rule_in,
+                    NET_FW_RULE_DIR_IN,
+                    Some(&validated_exe),
+                    None,
+                ) {
                     // Roll back outbound rule so firewall & UI never desync!
-                    let _ = delete_rule_if_present(&netsh, &rule_out);
+                    let _ = com_delete_rule_if_present(&rules, &rule_out);
                     return PolicyResult {
                         success: false,
                         message: format!(
-                            "Error al crear regla entrante (se revirtió el bloqueo) para {}",
-                            validated_exe
+                            "Error al crear regla entrante (COM, se revirtió la salida) para {}: {}",
+                            validated_exe, err
                         ),
                     };
                 }
 
                 PolicyResult {
                     success: true,
-                    message: format!("Windows Firewall: bloqueado {}", validated_exe),
+                    message: format!("Windows Firewall (COM): bloqueado {}", validated_exe),
                 }
             }
             FirewallPolicy::Allow => {
-                let ok_out = delete_rule_if_present(&netsh, &rule_out);
-                let ok_in = delete_rule_if_present(&netsh, &rule_in);
+                let ok_out = com_delete_rule_if_present(&rules, &rule_out).is_ok();
+                let ok_in = com_delete_rule_if_present(&rules, &rule_in).is_ok();
                 // Issue #14: Also clean up legacy v0.3.1 rules hashed from the non-canonical path if different
                 let raw_hash = fnv1a_hex(exe_owned.trim());
                 let mut ok_legacy = true;
                 if raw_hash != hash {
                     let legacy_out = format!("NetPulse_Block_App_{}_OUT", raw_hash);
                     let legacy_in = format!("NetPulse_Block_App_{}_IN", raw_hash);
-                    ok_legacy = delete_rule_if_present(&netsh, &legacy_out)
-                        && delete_rule_if_present(&netsh, &legacy_in);
+                    ok_legacy = com_delete_rule_if_present(&rules, &legacy_out).is_ok()
+                        && com_delete_rule_if_present(&rules, &legacy_in).is_ok();
                 }
                 PolicyResult {
                     success: ok_out && ok_in && ok_legacy,
                     message: if ok_out && ok_in && ok_legacy {
-                        format!("Windows Firewall: tráfico permitido nuevamente para {}", validated_exe)
+                        format!(
+                            "Windows Firewall (COM): tráfico permitido nuevamente para {}",
+                            validated_exe
+                        )
                     } else {
                         format!(
-                            "Error al eliminar una regla de Windows Firewall para {}",
+                            "Error al eliminar una regla de Windows Firewall (COM) para {}",
                             validated_exe
                         )
                     },
@@ -1089,76 +1202,61 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
     let rule_in = format!("NetPulse_Block_IP_{}_IN", hash);
 
     tokio::task::spawn_blocking(move || {
-        let Some(netsh) = trusted_netsh_path() else {
-            return PolicyResult {
-                success: false,
-                message: "No se encontró %SystemRoot%\\System32\\netsh.exe.".to_string(),
-            };
+        let (_com, rules) = match open_fw_rules() {
+            Ok(pair) => pair,
+            Err(msg) => return PolicyResult { success: false, message: msg },
         };
 
         if blocked {
-            let _ = delete_rule_if_present(&netsh, &rule_out);
-            let _ = delete_rule_if_present(&netsh, &rule_in);
+            let _ = com_delete_rule_if_present(&rules, &rule_out);
+            let _ = com_delete_rule_if_present(&rules, &rule_in);
 
-            let out_ok = run_netsh(
-                &netsh,
-                &[
-                    "advfirewall",
-                    "firewall",
-                    "add",
-                    "rule",
-                    &format!("name={}", rule_out),
-                    "dir=out",
-                    "action=block",
-                    &format!("remoteip={}", ip_owned),
-                    "enable=yes",
-                ],
-            );
-            if !out_ok {
-                return PolicyResult {
-                    success: false,
-                    message: format!("Error al bloquear salida hacia {} en Windows Firewall", ip_owned),
-                };
-            }
-
-            let in_ok = run_netsh(
-                &netsh,
-                &[
-                    "advfirewall",
-                    "firewall",
-                    "add",
-                    "rule",
-                    &format!("name={}", rule_in),
-                    "dir=in",
-                    "action=block",
-                    &format!("remoteip={}", ip_owned),
-                    "enable=yes",
-                ],
-            );
-            if !in_ok {
-                let _ = delete_rule_if_present(&netsh, &rule_out);
+            if let Err(err) = com_add_block_rule(
+                &rules,
+                &rule_out,
+                NET_FW_RULE_DIR_OUT,
+                None,
+                Some(&ip_owned),
+            ) {
                 return PolicyResult {
                     success: false,
                     message: format!(
-                        "Error al bloquear entrada desde {} (se revirtió la regla saliente)",
-                        ip_owned
+                        "Error al bloquear salida hacia {} en Windows Firewall (COM): {}",
+                        ip_owned, err
+                    ),
+                };
+            }
+
+            if let Err(err) = com_add_block_rule(
+                &rules,
+                &rule_in,
+                NET_FW_RULE_DIR_IN,
+                None,
+                Some(&ip_owned),
+            ) {
+                let _ = com_delete_rule_if_present(&rules, &rule_out);
+                return PolicyResult {
+                    success: false,
+                    message: format!(
+                        "Error al bloquear entrada desde {} (se revirtió la salida): {}",
+                        ip_owned, err
                     ),
                 };
             }
 
             PolicyResult {
                 success: true,
-                message: format!("Windows Firewall: tráfico bloqueado hacia {}", ip_owned),
+                message: format!("Windows Firewall (COM): tráfico bloqueado hacia {}", ip_owned),
             }
         } else {
-            let ok_out = delete_rule_if_present(&netsh, &rule_out);
-            let ok_in = delete_rule_if_present(&netsh, &rule_in);
+            let ok_out = com_delete_rule_if_present(&rules, &rule_out).is_ok();
+            let ok_in = com_delete_rule_if_present(&rules, &rule_in).is_ok();
             PolicyResult {
                 success: ok_out && ok_in,
                 message: if ok_out && ok_in {
-                    format!("Windows Firewall: tráfico restaurado para {}", ip_owned)
+                    format!("Windows Firewall (COM): tráfico restaurado para {}", ip_owned)
                 } else {
-                    format!("Error al desbloquear {} en Windows Firewall", ip_owned)
+                    format!("Error al desbloquear {} en Windows Firewall (COM)", ip_owned)
                 },
             }
         }
@@ -1167,158 +1265,104 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
     .map_err(|e| e.to_string())
 }
 
-fn rule_exists(netsh: &Path, rule_name: &str) -> bool {
-    run_netsh(netsh, &["advfirewall", "firewall", "show", "rule", &format!("name={}", rule_name)])
-}
-
-fn delete_rule_if_present(netsh: &Path, rule_name: &str) -> bool {
-    if !rule_exists(netsh, rule_name) {
-        return true;
-    }
-    let deleted = run_netsh(
-        netsh,
-        &["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name)],
-    );
-    deleted && !rule_exists(netsh, rule_name)
-}
-
-fn run_netsh(netsh: &Path, args: &[&str]) -> bool {
-    Command::new(netsh)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn trusted_powershell_path() -> Option<PathBuf> {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let candidate = PathBuf::from(sys_root)
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
-    }
-}
-
-/// Reads active BLOCK rules from Windows Defender Firewall using locale-independent COM (`HNetCfg.FwPolicy2`).
-/// Uses a static read-only script with zero dynamic arguments (immune to injection) and works without Admin.
+/// Reads active BLOCK rules directly from Windows Defender Firewall via native COM (`INetFwPolicy2` + `IEnumVARIANT`).
+/// Zero child processes (`powershell.exe` / `netsh.exe`), locale-independent, and works even without Admin privileges.
 pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesResponse, String> {
     let elevated = is_elevated();
 
     tokio::task::spawn_blocking(move || {
-        use serde::Deserialize;
         use crate::models::{OsBlockedRule, OsFirewallRulesResponse};
 
-        // Issue #7: UTF8Encoding($false) avoids UTF-8 BOM in Windows PowerShell 5.1
-        const READ_RULES_SCRIPT: &str = r#"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
-$fw = New-Object -ComObject HNetCfg.FwPolicy2
-$list = New-Object System.Collections.ArrayList
-foreach ($r in $fw.Rules) {
-  if ($r.Enabled -and $r.Action -eq 0) {
-    $null = $list.Add([pscustomobject]@{
-      name = [string]$r.Name
-      dir = [int]$r.Direction
-      app = [string]$r.ApplicationName
-      remote = [string]$r.RemoteAddresses
-      proto = [int]$r.Protocol
-      enabled = [bool]$r.Enabled
-    })
-  }
-}
-ConvertTo-Json -InputObject @($list) -Compress -Depth 2"#;
-
-        #[derive(Deserialize)]
-        struct RawWinRule {
-            name: String,
-            dir: i32,
-            app: String,
-            remote: String,
-            proto: i32,
-            enabled: bool,
-        }
-
-        let Some(ps) = trusted_powershell_path() else {
-            return OsFirewallRulesResponse {
-                supported: false,
-                platform: "windows".to_string(),
-                rules: vec![],
-                message: Some("No se encontró Windows PowerShell en System32.".to_string()),
-            };
+        let (_com, fw_rules) = match open_fw_rules() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                crate::collectors::record_warning(msg.clone());
+                return OsFirewallRulesResponse {
+                    supported: true,
+                    platform: "windows".to_string(),
+                    rules: vec![],
+                    message: Some(msg),
+                };
+            }
         };
 
-        let output = match Command::new(ps)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                READ_RULES_SCRIPT,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
+        let enumerator: IEnumVARIANT = match unsafe { fw_rules._NewEnum() }
+            .and_then(|unk| unk.cast::<IEnumVARIANT>())
         {
-            Ok(o) => o,
-            Err(e) => {
+            Ok(e) => e,
+            Err(err) => {
+                let msg = format!(
+                    "No se pudo enumerar las reglas de Windows Firewall (COM): {}",
+                    err
+                );
+                crate::collectors::record_warning(msg.clone());
                 return OsFirewallRulesResponse {
                     supported: true,
                     platform: "windows".to_string(),
                     rules: vec![],
-                    message: Some(format!("No se pudieron consultar las reglas de Windows Firewall: {}", e)),
+                    message: Some(msg),
                 };
             }
         };
 
-        if !output.status.success() {
-            return OsFirewallRulesResponse {
-                supported: true,
-                platform: "windows".to_string(),
-                rules: vec![],
-                message: Some("Windows Firewall no devolvió reglas (verifica el servicio MpsSvc).".to_string()),
-            };
-        }
+        let mut rules: Vec<OsBlockedRule> = Vec::new();
+        let mut idx: usize = 0;
 
-        let stdout_raw = String::from_utf8_lossy(&output.stdout);
-        let stdout_trimmed = stdout_raw.trim().trim_start_matches('\u{FEFF}').trim().to_string();
-        if stdout_trimmed.is_empty() {
-            return OsFirewallRulesResponse {
-                supported: true,
-                platform: "windows".to_string(),
-                rules: vec![],
-                message: Some("No hay reglas de bloqueo activas en Windows Firewall.".to_string()),
+        loop {
+            let mut var = VARIANT::default();
+            let mut fetched: u32 = 0;
+            let hr = unsafe {
+                enumerator.Next(
+                    std::slice::from_mut(&mut var),
+                    &mut fetched as *mut u32,
+                )
             };
-        }
-
-        let raw_rules: Vec<RawWinRule> = match serde_json::from_str(&stdout_trimmed) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                return OsFirewallRulesResponse {
-                    supported: true,
-                    platform: "windows".to_string(),
-                    rules: vec![],
-                    message: Some(format!(
-                        "Error al interpretar la respuesta de Windows Firewall ({}).",
-                        e
-                    )),
-                };
+            if hr.is_err() || fetched == 0 {
+                break;
             }
-        };
-        let mut rules: Vec<OsBlockedRule> = raw_rules
-            .into_iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                let is_netpulse = r.name.starts_with("NetPulse_");
-                let direction = match r.dir {
+
+            let Ok(disp) = IDispatch::try_from(&var) else {
+                continue;
+            };
+            let Ok(rule) = disp.cast::<INetFwRule>() else {
+                continue;
+            };
+
+            unsafe {
+                let enabled = rule.Enabled().map(|v| v == VARIANT_TRUE).unwrap_or(false);
+                if !enabled {
+                    continue;
+                }
+                let action = match rule.Action() {
+                    Ok(a) => a,
+                    Err(_) => continue,
+                };
+                if action != NET_FW_ACTION_BLOCK {
+                    continue;
+                }
+
+                let name = rule
+                    .Name()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let dir_val = rule.Direction().map(|d| d.0).unwrap_or(0);
+                let app_str = rule
+                    .ApplicationName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let remote_str = rule
+                    .RemoteAddresses()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let proto_val = rule.Protocol().unwrap_or(256);
+
+                let is_netpulse = name.starts_with("NetPulse_");
+                let direction = match dir_val {
                     1 => "inbound",
                     2 => "outbound",
                     _ => "both",
                 };
-                let protocol = match r.proto {
+                let protocol = match proto_val {
                     6 => "TCP",
                     17 => "UDP",
                     1 => "ICMPv4",
@@ -1326,29 +1370,31 @@ ConvertTo-Json -InputObject @($list) -Compress -Depth 2"#;
                     256 => "ANY",
                     _ => "OTHER",
                 };
-                let app_opt = if r.app.trim().is_empty() {
+                let app_opt = if app_str.trim().is_empty() {
                     None
                 } else {
-                    Some(r.app.trim().to_string())
+                    Some(app_str.trim().to_string())
                 };
-                let remote_opt = if r.remote.trim().is_empty() || r.remote.trim() == "*" {
+                let remote_opt = if remote_str.trim().is_empty() || remote_str.trim() == "*" {
                     None
                 } else {
-                    Some(r.remote.trim().to_string())
+                    Some(remote_str.trim().to_string())
                 };
-                OsBlockedRule {
-                    id: format!("win-rule-{}-{}", idx, fnv1a_hex(&r.name)),
-                    name: r.name,
+
+                rules.push(OsBlockedRule {
+                    id: format!("win-rule-{}-{}", idx, fnv1a_hex(&name)),
+                    name,
                     direction: direction.to_string(),
                     program: app_opt,
                     remote_addresses: remote_opt,
                     protocol: protocol.to_string(),
-                    enabled: r.enabled,
+                    enabled: true,
                     source: if is_netpulse { "netpulse" } else { "system" }.to_string(),
                     can_remove: is_netpulse && elevated,
-                }
-            })
-            .collect();
+                });
+                idx += 1;
+            }
+        }
 
         // Sort NetPulse rules first, then alphabetically
         rules.sort_by(|a, b| {
@@ -1363,7 +1409,7 @@ ConvertTo-Json -InputObject @($list) -Compress -Depth 2"#;
             platform: "windows".to_string(),
             rules,
             message: Some(format!(
-                "{} reglas de bloqueo activas leídas desde Windows Defender Firewall.",
+                "{} reglas de bloqueo activas leídas directamente vía Windows Firewall COM API.",
                 total
             )),
         }
@@ -1372,7 +1418,7 @@ ConvertTo-Json -InputObject @($list) -Compress -Depth 2"#;
     .map_err(|e| e.to_string())
 }
 
-/// Safely removes ONLY rules created by NetPulse (`NetPulse_*`) with strict character validation.
+/// Safely removes ONLY rules created by NetPulse (`NetPulse_*`) via native COM API with strict character validation.
 pub async fn remove_netpulse_rule(rule_name: &str) -> Result<PolicyResult, String> {
     if !is_elevated() {
         return Ok(PolicyResult {
@@ -1395,14 +1441,12 @@ pub async fn remove_netpulse_rule(rule_name: &str) -> Result<PolicyResult, Strin
     }
 
     tokio::task::spawn_blocking(move || {
-        let Some(netsh) = trusted_netsh_path() else {
-            return PolicyResult {
-                success: false,
-                message: "No se encontró %SystemRoot%\\System32\\netsh.exe.".to_string(),
-            };
+        let (_com, rules) = match open_fw_rules() {
+            Ok(pair) => pair,
+            Err(msg) => return PolicyResult { success: false, message: msg },
         };
 
-        let ok_main = delete_rule_if_present(&netsh, &trimmed);
+        let ok_main = com_delete_rule_if_present(&rules, &trimmed).is_ok();
         // Clean up sibling OUT/IN pair created by NetPulse so no half-blocked rule stays orphaned
         let sibling = if let Some(prefix) = trimmed.strip_suffix("_OUT") {
             Some(format!("{}_IN", prefix))
@@ -1413,16 +1457,16 @@ pub async fn remove_netpulse_rule(rule_name: &str) -> Result<PolicyResult, Strin
         };
         let ok_sibling = sibling
             .as_deref()
-            .map(|sib| delete_rule_if_present(&netsh, sib))
+            .map(|sib| com_delete_rule_if_present(&rules, sib).is_ok())
             .unwrap_or(true);
 
         let ok = ok_main && ok_sibling;
         PolicyResult {
             success: ok,
             message: if ok {
-                format!("Regla eliminada de Windows Firewall: {}", trimmed)
+                format!("Regla eliminada de Windows Firewall (COM): {}", trimmed)
             } else {
-                format!("No se pudo eliminar la regla {} en Windows Firewall.", trimmed)
+                format!("No se pudo eliminar la regla {} en Windows Firewall (COM).", trimmed)
             },
         }
     })

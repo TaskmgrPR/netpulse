@@ -28,6 +28,7 @@ unsafe extern "system" fn windows_ctrl_handler(ctrl_type: u32) -> windows::Win32
         ctrl_type,
         CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
     ) {
+        crate::collectors::etw::stop_session_sync();
         if let Some(shield) = WINDOWS_SHUTDOWN_SHIELD.get() {
             shield.restore_dns_on_exit_sync();
         }
@@ -121,6 +122,7 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
+                    crate::collectors::etw::stop_session_sync();
                     state_for_win.shield.restore_dns_on_exit_sync();
                 }
             }
@@ -154,6 +156,7 @@ pub fn run() {
                         let _ = app_handle.emit("netpulse://tray-toggle-pause", ());
                     }
                     "tray_quit" => {
+                        crate::collectors::etw::stop_session_sync();
                         shield_for_menu.restore_dns_on_exit_sync();
                         app_handle.exit(0);
                     }
@@ -297,11 +300,23 @@ pub fn run() {
                         let mut guard = eng_ref
                             .lock()
                             .map_err(|_| "TelemetryEngine mutex poisoned".to_string())?;
-                        Ok::<_, String>(guard.sample_tick(ts, &policies, &blocked))
+                        let (snap, alerts) = guard.sample_tick(ts, &policies, &blocked);
+                        let status = guard.engine_status();
+                        Ok::<_, String>((snap, alerts, status))
                     })
                     .await;
 
-                    if let Ok(Ok((snapshot, alerts))) = tick_result {
+                    if let Ok(Ok((snapshot, alerts, live_status))) = tick_result {
+                        {
+                            let mut st = state.engine_status.write().await;
+                            let changed = st.etw_active != live_status.etw_active
+                                || st.warnings.len() != live_status.warnings.len()
+                                || st.message != live_status.message;
+                            if changed {
+                                *st = live_status.clone();
+                                let _ = handle.emit("netpulse://engine-status", &live_status);
+                            }
+                        }
                         {
                             let mut known = state.known_apps.write().await;
                             for a in &snapshot.apps {
@@ -352,6 +367,7 @@ pub fn run() {
 
     app.run(move |_app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            crate::collectors::etw::stop_session_sync();
             state_for_exit.shield.restore_dns_on_exit_sync();
         }
     });

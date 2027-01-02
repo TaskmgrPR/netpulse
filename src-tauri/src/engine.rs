@@ -18,12 +18,15 @@ use crate::models::{
 pub struct TelemetryEngine {
     tick_count: u64,
     elevated: bool,
+    etw_started: bool,
     host_identity: collectors::types::HostIdentity,
     prev_nic_name: Option<String>,
     prev_nic_rx: Option<u64>,
     prev_nic_tx: Option<u64>,
     last_tick_instant: Option<Instant>,
     prev_pid_io: HashMap<u32, (u64, u64)>,
+    /// Short TTL cache of real remote UDP/QUIC endpoints captured via ETW so active datagram flows don't flicker.
+    recent_etw_udp: HashMap<(u32, String, u16, TransportProtocol), (u16, u64)>,
     session_rx: u64,
     session_tx: u64,
     app_totals: HashMap<String, (u64, u64)>,
@@ -39,16 +42,23 @@ impl TelemetryEngine {
     pub fn new() -> Self {
         let elevated = collectors::is_elevated();
         let host_identity = collectors::get_host_identity();
+        let etw_started = if elevated {
+            collectors::etw::start_session_if_elevated(&host_identity.local_ip)
+        } else {
+            false
+        };
 
         Self {
             tick_count: 0,
             elevated,
+            etw_started,
             host_identity,
             prev_nic_name: None,
             prev_nic_rx: None,
             prev_nic_tx: None,
             last_tick_instant: None,
             prev_pid_io: HashMap::new(),
+            recent_etw_udp: HashMap::new(),
             session_rx: 0,
             session_tx: 0,
             app_totals: HashMap::new(),
@@ -67,19 +77,23 @@ impl TelemetryEngine {
         } else {
             EngineMode::Partial
         };
+        let etw_live = self.etw_started && collectors::etw::is_active();
         EngineStatus {
             engine_mode: mode,
             elevated: self.elevated,
-            etw_active: false, // Uses native NIC counters + socket tables (ETW per-socket planned)
+            etw_active: etw_live,
             ip_helper_active: true,
             lan_scanner_active: true,
             geoip_loaded: geoip::has_mmdb_loaded(),
             firewall_ready: self.elevated,
-            message: Some(if self.elevated {
-                "Motor nativo 100% offline con privilegios completos (Sockets TCP/UDP IPv4/IPv6 + Firewall · consumo por app estimado vía NIC + I/O)."
+            message: Some(if etw_live {
+                "Motor nativo 100% offline con ETW Kernel activo: tráfico exacto por socket (TCP/UDP/QUIC sin ruido de disco) + Firewall COM nativo."
+                    .to_string()
+            } else if self.elevated {
+                "Motor nativo 100% offline con privilegios completos (Sockets TCP/UDP IPv4/IPv6 + Firewall nativo · consumo por app estimado vía NIC + I/O)."
                     .to_string()
             } else {
-                "Modo parcial sin privilegios: conexiones activas visibles; ejecuta como Admin/sudo para Firewall, Escudo DNS y procesos protegidos."
+                "Modo parcial sin privilegios: conexiones activas visibles; ejecuta como Admin/sudo para ETW exacto, Firewall, Escudo DNS y procesos protegidos."
                     .to_string()
             }),
             warnings: collectors::current_warnings(),
@@ -159,10 +173,119 @@ impl TelemetryEngine {
             self.cached_lan = lan;
         }
 
-        // 3. Sample active OS sockets and resolve owning processes
-        let raw_sockets = collectors::sample_sockets();
+        // 3. Sample active OS sockets, drain real ETW per-socket flows (if active), and resolve owning processes
+        let etw_live = self.etw_started && collectors::etw::is_active();
+        let etw_flows = if etw_live {
+            collectors::etw::drain_tick_flows()
+        } else {
+            HashMap::new()
+        };
+
+        // Track real UDP/QUIC endpoints seen via ETW with a 4-second TTL so active flows stay smooth
+        let mut etw_udp_pids: HashSet<u32> = HashSet::new();
+        if etw_live {
+            for (fk, _) in &etw_flows {
+                if matches!(fk.protocol, TransportProtocol::Udp | TransportProtocol::Quic) {
+                    self.recent_etw_udp.insert(
+                        (fk.pid, fk.remote_ip.clone(), fk.remote_port, fk.protocol.clone()),
+                        (fk.local_port, now_ms),
+                    );
+                }
+            }
+            self.recent_etw_udp
+                .retain(|_, (_, last_seen)| now_ms.saturating_sub(*last_seen) <= 4_000);
+            for (pid, _, _, _) in self.recent_etw_udp.keys() {
+                etw_udp_pids.insert(*pid);
+            }
+        } else {
+            self.recent_etw_udp.clear();
+        }
+
+        let mut raw_sockets = collectors::sample_sockets();
+        if etw_live {
+            // Replace gateway-placeholder Windows UDP rows with REAL remote UDP/QUIC endpoints captured by ETW!
+            let gw = self.host_identity.gateway_ip.as_str();
+            raw_sockets.retain(|s| {
+                !(s.protocol == TransportProtocol::Udp
+                    && s.remote_ip == gw
+                    && s.remote_port == s.local_port
+                    && etw_udp_pids.contains(&s.pid))
+            });
+
+            let mut existing_keys: HashSet<(u32, String, u16, TransportProtocol)> = raw_sockets
+                .iter()
+                .map(|s| {
+                    let proto = if s.protocol == TransportProtocol::Udp && s.remote_port == 443 {
+                        TransportProtocol::Quic
+                    } else {
+                        s.protocol.clone()
+                    };
+                    (s.pid, s.remote_ip.clone(), s.remote_port, proto)
+                })
+                .collect();
+
+            // Inject active ETW flows (both short-lived TCP bursts and real remote UDP/QUIC connections)
+            for (fk, _) in &etw_flows {
+                let k = (fk.pid, fk.remote_ip.clone(), fk.remote_port, fk.protocol.clone());
+                if existing_keys.insert(k) {
+                    raw_sockets.push(collectors::types::RawSocket {
+                        pid: fk.pid,
+                        protocol: fk.protocol.clone(),
+                        local_ip: self.host_identity.local_ip.clone(),
+                        local_port: fk.local_port,
+                        remote_ip: fk.remote_ip.clone(),
+                        remote_port: fk.remote_port,
+                        state: if fk.protocol == TransportProtocol::Tcp {
+                            ConnectionState::Established
+                        } else {
+                            ConnectionState::UdpActive
+                        },
+                    });
+                }
+            }
+            for ((pid, remote_ip, remote_port, proto), (local_port, _)) in &self.recent_etw_udp {
+                let k = (*pid, remote_ip.clone(), *remote_port, proto.clone());
+                if existing_keys.insert(k) {
+                    raw_sockets.push(collectors::types::RawSocket {
+                        pid: *pid,
+                        protocol: proto.clone(),
+                        local_ip: self.host_identity.local_ip.clone(),
+                        local_port: *local_port,
+                        remote_ip: remote_ip.clone(),
+                        remote_port: *remote_port,
+                        state: ConnectionState::UdpActive,
+                    });
+                }
+            }
+        }
+
         let pids: HashSet<u32> = raw_sockets.iter().map(|s| s.pid).collect();
         let proc_map = collectors::sample_processes(&pids);
+
+        // Map ETW per-socket bytes directly to canonical edge keys `(app_id->target_id:remote_port:proto)`
+        let mut etw_edge_bytes: HashMap<String, (u64, u64)> = HashMap::new();
+        if etw_live && !etw_flows.is_empty() {
+            for (fk, bytes) in &etw_flows {
+                let pinfo = proc_map.get(&fk.pid);
+                let proc_name = pinfo
+                    .map(|p| p.process_name.clone())
+                    .unwrap_or_else(|| format!("pid-{}", fk.pid));
+                let exe_path = pinfo
+                    .map(|p| p.exe_path.clone())
+                    .unwrap_or_else(|| proc_name.clone());
+                let app_id = crate::collectors::firewall::canonical_app_id(&proc_name, &exe_path);
+                let is_lan = geoip::is_private_or_local_ip(&fk.remote_ip);
+                let target_id = if is_lan {
+                    format!("lan:{}", fk.remote_ip)
+                } else {
+                    format!("host:{}", fk.remote_ip)
+                };
+                let edge_key = format!("{}->{}:{}:{:?}", app_id, target_id, fk.remote_port, fk.protocol);
+                let entry = etw_edge_bytes.entry(edge_key).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(bytes.rx_bytes);
+                entry.1 = entry.1.saturating_add(bytes.tx_bytes);
+            }
+        }
 
         // Compute per-PID IO deltas and prune exited PIDs to keep memory bounded
         let mut pid_io_delta: HashMap<u32, (u64, u64)> = HashMap::new();
@@ -324,7 +447,8 @@ impl TelemetryEngine {
             }
         }
 
-        // 5. Distribute real NIC rxBps/txBps across active connections cleanly
+        // 5. Attribute rxBps/txBps: use exact kernel ETW per-socket accounting when active,
+        // otherwise fall back to real NIC totals weighted by active sockets + process I/O.
         let mut edges: Vec<ConnectionEdge> = edge_dedup.into_values().collect();
         let active_weight_rx: f64 = app_accums.values().map(|a| a.weight_rx).sum();
         let active_weight_tx: f64 = app_accums.values().map(|a| a.weight_tx).sum();
@@ -336,53 +460,87 @@ impl TelemetryEngine {
         let mut lan_rx_map: HashMap<String, u64> = HashMap::new();
         let mut lan_tx_map: HashMap<String, u64> = HashMap::new();
 
-        for (app_id, acc) in &app_accums {
-            let rx = if active_weight_rx > 0.0 {
-                ((total_rx_bps as f64) * (acc.weight_rx / active_weight_rx)) as u64
-            } else {
-                0
-            };
-            let tx = if active_weight_tx > 0.0 {
-                ((total_tx_bps as f64) * (acc.weight_tx / active_weight_tx)) as u64
-            } else {
-                0
-            };
-            app_rx_map.insert(app_id.clone(), rx);
-            app_tx_map.insert(app_id.clone(), tx);
-        }
-
-        // Count active edges per app
-        let mut active_edges_per_app: HashMap<String, u64> = HashMap::new();
-        for e in &edges {
-            if !e.blocked {
-                *active_edges_per_app.entry(e.app_id.clone()).or_insert(0) += 1;
-            }
-        }
-
         let mut blocked_count = 0u32;
-        for e in &mut edges {
-            if e.blocked {
-                blocked_count += 1;
-                e.rx_bps = 0;
-                e.tx_bps = 0;
-                continue;
-            }
-            let div = active_edges_per_app
-                .get(&e.app_id)
-                .copied()
-                .unwrap_or(1)
-                .max(1);
-            e.rx_bps = app_rx_map.get(&e.app_id).copied().unwrap_or(0) / div;
-            e.tx_bps = app_tx_map.get(&e.app_id).copied().unwrap_or(0) / div;
+        let mut etw_sum_rx = 0u64;
+        let mut etw_sum_tx = 0u64;
 
-            if e.target_kind == "remote" {
-                *host_rx_map.entry(e.target_id.clone()).or_insert(0) += e.rx_bps;
-                *host_tx_map.entry(e.target_id.clone()).or_insert(0) += e.tx_bps;
-            } else {
-                *lan_rx_map.entry(e.target_id.clone()).or_insert(0) += e.rx_bps;
-                *lan_tx_map.entry(e.target_id.clone()).or_insert(0) += e.tx_bps;
+        if etw_live && !resumed_from_sleep && !iface_switched {
+            let safe_dt = dt_secs.max(0.2);
+            for e in &mut edges {
+                if e.blocked {
+                    blocked_count += 1;
+                    e.rx_bps = 0;
+                    e.tx_bps = 0;
+                    continue;
+                }
+                let (rx_b, tx_b) = etw_edge_bytes.get(&e.id).copied().unwrap_or((0, 0));
+                e.rx_bps = ((rx_b as f64) / safe_dt) as u64;
+                e.tx_bps = ((tx_b as f64) / safe_dt) as u64;
+                etw_sum_rx = etw_sum_rx.saturating_add(e.rx_bps);
+                etw_sum_tx = etw_sum_tx.saturating_add(e.tx_bps);
+
+                *app_rx_map.entry(e.app_id.clone()).or_insert(0) += e.rx_bps;
+                *app_tx_map.entry(e.app_id.clone()).or_insert(0) += e.tx_bps;
+
+                if e.target_kind == "remote" {
+                    *host_rx_map.entry(e.target_id.clone()).or_insert(0) += e.rx_bps;
+                    *host_tx_map.entry(e.target_id.clone()).or_insert(0) += e.tx_bps;
+                } else {
+                    *lan_rx_map.entry(e.target_id.clone()).or_insert(0) += e.rx_bps;
+                    *lan_tx_map.entry(e.target_id.clone()).or_insert(0) += e.tx_bps;
+                }
+            }
+        } else {
+            for (app_id, acc) in &app_accums {
+                let rx = if active_weight_rx > 0.0 {
+                    ((total_rx_bps as f64) * (acc.weight_rx / active_weight_rx)) as u64
+                } else {
+                    0
+                };
+                let tx = if active_weight_tx > 0.0 {
+                    ((total_tx_bps as f64) * (acc.weight_tx / active_weight_tx)) as u64
+                } else {
+                    0
+                };
+                app_rx_map.insert(app_id.clone(), rx);
+                app_tx_map.insert(app_id.clone(), tx);
+            }
+
+            // Count active edges per app
+            let mut active_edges_per_app: HashMap<String, u64> = HashMap::new();
+            for e in &edges {
+                if !e.blocked {
+                    *active_edges_per_app.entry(e.app_id.clone()).or_insert(0) += 1;
+                }
+            }
+
+            for e in &mut edges {
+                if e.blocked {
+                    blocked_count += 1;
+                    e.rx_bps = 0;
+                    e.tx_bps = 0;
+                    continue;
+                }
+                let div = active_edges_per_app
+                    .get(&e.app_id)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1);
+                e.rx_bps = app_rx_map.get(&e.app_id).copied().unwrap_or(0) / div;
+                e.tx_bps = app_tx_map.get(&e.app_id).copied().unwrap_or(0) / div;
+
+                if e.target_kind == "remote" {
+                    *host_rx_map.entry(e.target_id.clone()).or_insert(0) += e.rx_bps;
+                    *host_tx_map.entry(e.target_id.clone()).or_insert(0) += e.tx_bps;
+                } else {
+                    *lan_rx_map.entry(e.target_id.clone()).or_insert(0) += e.rx_bps;
+                    *lan_tx_map.entry(e.target_id.clone()).or_insert(0) += e.tx_bps;
+                }
             }
         }
+
+        let total_rx_bps = total_rx_bps.max(etw_sum_rx);
+        let total_tx_bps = total_tx_bps.max(etw_sum_tx);
 
         // 6. Build AppNodes + detect brand-new apps
         let mut apps: Vec<AppNode> = Vec::new();

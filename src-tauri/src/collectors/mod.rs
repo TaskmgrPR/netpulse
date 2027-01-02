@@ -1,4 +1,5 @@
 pub mod blocklist_data;
+pub mod etw;
 pub mod firewall;
 pub mod geoip;
 pub mod lan;

@@ -1,4 +1,4 @@
-//! Native Linux telemetry & firewall implementation via /proc (IPv4 + IPv6) and iptables/ip6tables.
+//! Native Linux telemetry & firewall implementation via /proc (IPv4 + IPv6), nftables (primary), and iptables/ip6tables (fallback).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -415,7 +415,7 @@ pub async fn scan_lan_now() -> Result<LanScanResult, String> {
 }
 
 /// Honest Linux per-app firewall handler:
-/// Standard iptables cannot filter safely by executable path (only by UID/cgroup/eBPF).
+/// Neither nftables nor iptables can safely filter by executable path (only UID/cgroup/eBPF).
 /// Never return fake `success: true` when no real kernel rule was enforced.
 pub async fn apply_app_policy(
     app_id: &str,
@@ -426,7 +426,7 @@ pub async fn apply_app_policy(
         return Ok(PolicyResult {
             success: false,
             message:
-                "En Linux el firewall requiere root (sudo). Además, iptables solo soporta bloqueo por IP remota (bloqueo por app vía cgroup/eBPF en desarrollo)."
+                "En Linux el firewall requiere root (sudo). Además, nftables/iptables solo soportan bloqueo por IP remota (bloqueo por app vía cgroup/eBPF en desarrollo)."
                     .to_string(),
         });
     }
@@ -434,7 +434,7 @@ pub async fn apply_app_policy(
     Ok(PolicyResult {
         success: false,
         message: format!(
-            "Bloqueo por aplicación ({}) aún no disponible con iptables en Linux (evitamos bloquear tu usuario entero). Usa el bloqueo por IP remota desde el Inspector.",
+            "Bloqueo por aplicación ({}) aún no disponible en Linux (evitamos bloquear tu usuario entero). Usa el bloqueo por IP remota desde el Inspector.",
             app_id
         ),
     })
@@ -444,7 +444,7 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
     if !is_elevated() {
         return Ok(PolicyResult {
             success: false,
-            message: "Ejecuta NetPulse con sudo/root para bloquear IPs con iptables/ip6tables."
+            message: "Ejecuta NetPulse con sudo/root para bloquear IPs con nftables o iptables/ip6tables."
                 .to_string(),
         });
     }
@@ -466,19 +466,42 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
         });
     }
 
-    let bin_name = if parsed.is_ipv6() { "ip6tables" } else { "iptables" };
-    let Some(bin) = resolve_sbin_binary(bin_name) else {
-        return Ok(PolicyResult {
-            success: false,
-            message: format!(
-                "No se encontró el binario {} en /usr/sbin o /sbin.",
-                bin_name
-            ),
-        });
-    };
     let ip_str = parsed.to_string();
 
     tokio::task::spawn_blocking(move || {
+        // Primary backend: native Linux nftables (`table inet netpulse`, unified IPv4 + IPv6)
+        if let Some(nft) = resolve_usable_nft_binary() {
+            let result = apply_host_block_nft(&nft, parsed, blocked);
+            if !blocked {
+                // Also clean up any legacy v0.5.0 iptables/ip6tables rule for this IP if present
+                let legacy_bin_name = if parsed.is_ipv6() { "ip6tables" } else { "iptables" };
+                if let Some(legacy_bin) = resolve_sbin_binary(legacy_bin_name) {
+                    let comment = format!("NetPulse_{}", ip_str);
+                    let out_spec = [
+                        "OUTPUT", "-d", &ip_str, "-m", "comment", "--comment", &comment, "-j", "DROP",
+                    ];
+                    let in_spec = [
+                        "INPUT", "-s", &ip_str, "-m", "comment", "--comment", &comment, "-j", "DROP",
+                    ];
+                    let _ = remove_all_matching_rules(&legacy_bin, &out_spec);
+                    let _ = remove_all_matching_rules(&legacy_bin, &in_spec);
+                }
+            }
+            return result;
+        }
+
+        // Fallback backend: legacy iptables / ip6tables
+        let bin_name = if parsed.is_ipv6() { "ip6tables" } else { "iptables" };
+        let Some(bin) = resolve_sbin_binary(bin_name) else {
+            return PolicyResult {
+                success: false,
+                message: format!(
+                    "No se encontró nft ni {} en /usr/sbin o /sbin.",
+                    bin_name
+                ),
+            };
+        };
+
         let comment = format!("NetPulse_{}", ip_str);
         let out_spec = [
             "OUTPUT", "-d", &ip_str, "-m", "comment", "--comment", &comment, "-j", "DROP",
@@ -489,7 +512,15 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
 
         if blocked {
             let out_ok = ensure_rule_present(&bin, &out_spec);
-            let in_ok = ensure_rule_present(&bin, &in_spec);
+            let in_ok = if out_ok {
+                ensure_rule_present(&bin, &in_spec)
+            } else {
+                false
+            };
+            if out_ok && !in_ok {
+                // Atomic rollback so outbound rule is never left half-applied
+                let _ = remove_all_matching_rules(&bin, &out_spec);
+            }
             PolicyResult {
                 success: out_ok && in_ok,
                 message: if out_ok && in_ok {
@@ -513,6 +544,214 @@ pub async fn apply_host_block(ip: &str, blocked: bool) -> Result<PolicyResult, S
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+fn resolve_usable_nft_binary() -> Option<String> {
+    let nft = resolve_sbin_binary("nft")?;
+    let ok = Command::new(&nft)
+        .args(["list", "tables"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        Some(nft)
+    } else {
+        None
+    }
+}
+
+fn ensure_nft_table_and_chains(nft: &str) -> bool {
+    let table_ok = Command::new(nft)
+        .args(["add", "table", "inet", "netpulse"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !table_ok {
+        return false;
+    }
+
+    let out_chain_ok = Command::new(nft)
+        .args([
+            "add",
+            "chain",
+            "inet",
+            "netpulse",
+            "output",
+            "{ type filter hook output priority 0; policy accept; }",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let in_chain_ok = Command::new(nft)
+        .args([
+            "add",
+            "chain",
+            "inet",
+            "netpulse",
+            "input",
+            "{ type filter hook input priority 0; policy accept; }",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    out_chain_ok && in_chain_ok
+}
+
+fn parse_nft_handles_from_table_output(text: &str, target_comment: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut current_chain: Option<String> = None;
+    let needle = format!("comment \"{}\"", target_comment);
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("chain ") {
+            if let Some(name) = rest.split_whitespace().next() {
+                current_chain = Some(name.trim_end_matches('{').to_string());
+            }
+            continue;
+        }
+        if line == "}" {
+            if current_chain.is_some() {
+                current_chain = None;
+            }
+            continue;
+        }
+        if let Some(ref chain) = current_chain {
+            if line.contains(&needle) {
+                if let Some((_, handle_part)) = line.rsplit_once("# handle ") {
+                    if let Ok(handle) = handle_part.trim().parse::<u64>() {
+                        out.push((chain.clone(), handle));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn nft_remove_by_comment(nft: &str, comment: &str) -> bool {
+    let Ok(output) = Command::new(nft)
+        .args(["-a", "list", "table", "inet", "netpulse"])
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("No such file or directory") || stderr.contains("does not exist") {
+            // Table does not exist yet -> nothing to remove
+            return true;
+        }
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let handles = parse_nft_handles_from_table_output(&text, comment);
+    for (chain, handle) in handles {
+        let handle_str = handle.to_string();
+        let ok = Command::new(nft)
+            .args([
+                "delete",
+                "rule",
+                "inet",
+                "netpulse",
+                &chain,
+                "handle",
+                &handle_str,
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_host_block_nft(nft: &str, parsed: IpAddr, blocked: bool) -> PolicyResult {
+    let ip_str = parsed.to_string();
+    let comment = format!("NetPulse_{}", ip_str);
+    let comment_quoted = format!("\"{}\"", comment);
+    let family_kw = if parsed.is_ipv6() { "ip6" } else { "ip" };
+
+    if blocked {
+        if !ensure_nft_table_and_chains(nft) {
+            return PolicyResult {
+                success: false,
+                message: "No se pudo inicializar la tabla 'inet netpulse' en nftables.".to_string(),
+            };
+        }
+        // Remove any existing rule for this IP to prevent duplicates
+        let _ = nft_remove_by_comment(nft, &comment);
+
+        let out_ok = Command::new(nft)
+            .args([
+                "insert",
+                "rule",
+                "inet",
+                "netpulse",
+                "output",
+                family_kw,
+                "daddr",
+                &ip_str,
+                "drop",
+                "comment",
+                &comment_quoted,
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !out_ok {
+            return PolicyResult {
+                success: false,
+                message: format!("nftables: error al bloquear salida hacia {}", ip_str),
+            };
+        }
+
+        let in_ok = Command::new(nft)
+            .args([
+                "insert",
+                "rule",
+                "inet",
+                "netpulse",
+                "input",
+                family_kw,
+                "saddr",
+                &ip_str,
+                "drop",
+                "comment",
+                &comment_quoted,
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !in_ok {
+            let _ = nft_remove_by_comment(nft, &comment);
+            return PolicyResult {
+                success: false,
+                message: format!(
+                    "nftables: error al bloquear entrada desde {} (se revirtió la salida)",
+                    ip_str
+                ),
+            };
+        }
+
+        PolicyResult {
+            success: true,
+            message: format!("nftables (inet netpulse): tráfico bloqueado hacia {}", ip_str),
+        }
+    } else {
+        let removed = nft_remove_by_comment(nft, &comment);
+        PolicyResult {
+            success: removed,
+            message: if removed {
+                format!("nftables (inet netpulse): tráfico restaurado para {}", ip_str)
+            } else {
+                format!("nftables: error al eliminar regla para {}", ip_str)
+            },
+        }
+    }
 }
 
 fn rule_exists(bin: &str, spec: &[&str]) -> bool {
@@ -564,7 +803,7 @@ fn resolve_sbin_binary(name: &str) -> Option<String> {
     None
 }
 
-/// Reads active DROP/REJECT rules from Linux `iptables-save` and `ip6tables-save`.
+/// Reads active DROP/REJECT rules from Linux `nft list ruleset` (primary) and `iptables-save`/`ip6tables-save` (deduplicated).
 pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesResponse, String> {
     let elevated = is_elevated();
 
@@ -577,13 +816,40 @@ pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesRes
                 platform: "linux".to_string(),
                 rules: vec![],
                 message: Some(
-                    "En Linux se requiere root (sudo) para leer las tablas activas de iptables/ip6tables."
+                    "En Linux se requiere root (sudo) para leer las tablas activas de nftables / iptables."
                         .to_string(),
                 ),
             };
         }
 
         let mut rules: Vec<OsBlockedRule> = Vec::new();
+        let mut dedup_keys: HashSet<(String, String, Option<String>)> = HashSet::new();
+        let mut backends_used: Vec<&str> = Vec::new();
+
+        // 1. Primary: native nftables ruleset
+        if let Some(nft_path) = resolve_usable_nft_binary() {
+            if let Ok(output) = Command::new(&nft_path).args(["list", "ruleset"]).output() {
+                if output.status.success() {
+                    backends_used.push("nftables");
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    for rule in parse_nft_ruleset(&text, elevated) {
+                        let norm_addr = rule.remote_addresses.as_deref().map(|a| {
+                            a.strip_suffix("/32")
+                                .or_else(|| a.strip_suffix("/128"))
+                                .unwrap_or(a)
+                                .to_string()
+                        });
+                        let key = (rule.name.clone(), rule.direction.clone(), norm_addr);
+                        if dedup_keys.insert(key) {
+                            rules.push(rule);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Legacy / complementary iptables-save & ip6tables-save
+        let mut saw_iptables = false;
         for (bin_name, family) in [("iptables-save", "IPv4"), ("ip6tables-save", "IPv6")] {
             let Some(bin_path) = resolve_sbin_binary(bin_name) else {
                 continue;
@@ -594,12 +860,23 @@ pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesRes
             if !output.status.success() {
                 continue;
             }
+            saw_iptables = true;
             let text = String::from_utf8_lossy(&output.stdout);
             for (line_idx, line) in text.lines().enumerate() {
                 if let Some(rule) = parse_iptables_rule_line(line, family, line_idx, elevated) {
-                    rules.push(rule);
+                    let norm_addr = rule
+                        .remote_addresses
+                        .as_deref()
+                        .map(|a| a.strip_suffix("/32").or_else(|| a.strip_suffix("/128")).unwrap_or(a).to_string());
+                    let key = (rule.name.clone(), rule.direction.clone(), norm_addr);
+                    if dedup_keys.insert(key) {
+                        rules.push(rule);
+                    }
                 }
             }
+        }
+        if saw_iptables {
+            backends_used.push("iptables");
         }
 
         rules.sort_by(|a, b| {
@@ -609,18 +886,170 @@ pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesRes
         });
 
         let total = rules.len();
+        let backend_label = if backends_used.is_empty() {
+            "Linux Firewall".to_string()
+        } else {
+            backends_used.join(" + ")
+        };
         OsFirewallRulesResponse {
             supported: true,
             platform: "linux".to_string(),
             rules,
             message: Some(format!(
-                "{} reglas DROP/REJECT activas leídas desde iptables/ip6tables.",
-                total
+                "{} reglas DROP/REJECT activas leídas desde {}.",
+                total, backend_label
             )),
         }
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Parses `nft list ruleset` text output into structured `OsBlockedRule` records.
+fn parse_nft_ruleset(text: &str, elevated: bool) -> Vec<crate::models::OsBlockedRule> {
+    let mut rules = Vec::new();
+    let mut current_table = String::new();
+    let mut current_chain = String::new();
+    let mut current_direction = "both".to_string();
+    let mut rule_idx = 0usize;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("table ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2 {
+                current_table = format!("{} {}", parts[0], parts[1].trim_end_matches('{'));
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("chain ") {
+            let name = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("chain")
+                .trim_end_matches('{');
+            current_chain = name.to_string();
+            let lower = name.to_lowercase();
+            current_direction = if lower.contains("output") {
+                "outbound".to_string()
+            } else if lower.contains("input") {
+                "inbound".to_string()
+            } else {
+                "both".to_string()
+            };
+            continue;
+        }
+        if line == "}" {
+            if !current_chain.is_empty() {
+                current_chain.clear();
+                current_direction = "both".to_string();
+            } else {
+                current_table.clear();
+            }
+            continue;
+        }
+        if current_chain.is_empty() {
+            continue;
+        }
+        if line.starts_with("type ") && line.contains("hook ") {
+            if line.contains("hook output") {
+                current_direction = "outbound".to_string();
+            } else if line.contains("hook input") {
+                current_direction = "inbound".to_string();
+            }
+            continue;
+        }
+
+        // Strip only trailing ` # handle <N>` metadata so `#` inside quoted comments is preserved
+        let rule_part = line
+            .rsplit_once(" # handle ")
+            .map(|(left, _)| left)
+            .unwrap_or(line)
+            .trim();
+        let tokens = split_iptables_tokens(rule_part);
+        if tokens.is_empty() {
+            continue;
+        }
+
+        // Must contain an actual `drop` or `reject` verdict token (not chain policy declarations)
+        let has_block_verdict = tokens.iter().any(|t| matches!(t.as_str(), "drop" | "reject"));
+        if !has_block_verdict {
+            continue;
+        }
+
+        let mut src_ip: Option<String> = None;
+        let mut dst_ip: Option<String> = None;
+        let mut proto = "ANY".to_string();
+        let mut comment: Option<String> = None;
+
+        let mut i = 0usize;
+        while i < tokens.len() {
+            let tok = tokens[i].as_str();
+            match tok {
+                "ip" | "ip6" if i + 2 < tokens.len() => {
+                    let field = tokens[i + 1].as_str();
+                    if field == "saddr" || field == "daddr" {
+                        let (val, consumed) = if tokens[i + 2] == "!=" && i + 3 < tokens.len() {
+                            (format!("! {}", tokens[i + 3]), 4)
+                        } else {
+                            (tokens[i + 2].clone(), 3)
+                        };
+                        if field == "saddr" {
+                            src_ip = Some(val);
+                        } else {
+                            dst_ip = Some(val);
+                        }
+                        i += consumed;
+                        continue;
+                    }
+                    i += 1;
+                }
+                "tcp" | "udp" | "icmp" | "icmpv6" => {
+                    proto = tok.to_uppercase();
+                    i += 1;
+                }
+                "comment" if i + 1 < tokens.len() => {
+                    comment = Some(tokens[i + 1].clone());
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+
+        let remote_ip = match current_direction.as_str() {
+            "outbound" => dst_ip.or(src_ip),
+            "inbound" => src_ip.or(dst_ip),
+            _ => dst_ip.or(src_ip),
+        };
+
+        let is_netpulse = comment
+            .as_deref()
+            .map(|c| c.starts_with("NetPulse_"))
+            .unwrap_or(false);
+        let display_name = comment.unwrap_or_else(|| {
+            format!("nft {} {} ({})", current_table, current_chain, rule_idx)
+        });
+
+        rules.push(crate::models::OsBlockedRule {
+            id: format!("linux-nft-{}-{}", current_chain, rule_idx),
+            name: display_name,
+            direction: current_direction.clone(),
+            program: None,
+            remote_addresses: remote_ip,
+            protocol: proto,
+            enabled: true,
+            source: if is_netpulse { "netpulse" } else { "system" }.to_string(),
+            can_remove: is_netpulse && elevated,
+        });
+        rule_idx += 1;
+    }
+
+    rules
 }
 
 /// Safely removes ONLY NetPulse-created IP rules (`NetPulse_<ip>`) on Linux.
@@ -826,5 +1255,63 @@ mod tests {
             true
         )
         .is_none());
+    }
+
+    #[test]
+    fn parse_nft_handles_extracts_exact_chain_and_handle() {
+        let sample = r#"
+table inet netpulse {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        ip daddr 1.2.3.4 drop comment "NetPulse_1.2.3.4" # handle 14
+        ip6 daddr 2606:4700::1111 drop comment "NetPulse_2606:4700::1111" # handle 22
+    }
+    chain input {
+        type filter hook input priority 0; policy accept;
+        ip saddr 1.2.3.4 drop comment "NetPulse_1.2.3.4" # handle 15
+    }
+}
+"#;
+        let handles = parse_nft_handles_from_table_output(sample, "NetPulse_1.2.3.4");
+        assert_eq!(
+            handles,
+            vec![("output".to_string(), 14), ("input".to_string(), 15)]
+        );
+
+        let v6_handles = parse_nft_handles_from_table_output(sample, "NetPulse_2606:4700::1111");
+        assert_eq!(v6_handles, vec![("output".to_string(), 22)]);
+    }
+
+    #[test]
+    fn parse_nft_ruleset_handles_netpulse_system_negation_and_ignores_policy_drop() {
+        let sample = r#"
+table inet netpulse {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        ip daddr 198.51.100.7 drop comment "NetPulse_198.51.100.7" # handle 9
+    }
+}
+table inet filter {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        ip saddr != 192.168.1.0/24 tcp dport 22 reject
+        ip saddr 10.0.0.1 accept
+    }
+}
+"#;
+        let rules = parse_nft_ruleset(sample, true);
+        assert_eq!(rules.len(), 2);
+
+        assert_eq!(rules[0].name, "NetPulse_198.51.100.7");
+        assert_eq!(rules[0].source, "netpulse");
+        assert!(rules[0].can_remove);
+        assert_eq!(rules[0].direction, "outbound");
+        assert_eq!(rules[0].remote_addresses.as_deref(), Some("198.51.100.7"));
+
+        assert_eq!(rules[1].source, "system");
+        assert!(!rules[1].can_remove);
+        assert_eq!(rules[1].direction, "inbound");
+        assert_eq!(rules[1].protocol, "TCP");
+        assert_eq!(rules[1].remote_addresses.as_deref(), Some("! 192.168.1.0/24"));
     }
 }

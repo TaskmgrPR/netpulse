@@ -44,7 +44,8 @@
 - [x] Empaquetado e instaladores automáticos Windows (`.exe` NSIS, `.msi`) y Linux (`.AppImage`, `.deb`, `.rpm`) vía GitHub Actions
 - [ ] Alertas avanzadas adicionales (detección de cambio de DNS externo y primera salida a internet persistente entre sesiones; nuevas apps y nuevos dispositivos LAN ya activos)
 - [x] Colector UDP nativo en Windows (`GetExtendedUdpTable` IPv4/IPv6) + suite de tests unitarios Rust (`cargo test --lib` en CI Windows & Linux) + diagnósticos visibles (`EngineStatus.warnings`) + matriz de privilegios y transparencia en `README.md` (`v0.5.0`)
-- [ ] Lectura de `nftables` en Linux y migración futura a WFP nativo en Windows / ETW por socket
+- [x] **Blindaje del motor (`v0.6.0`):** API COM nativa de Windows Firewall (`INetFwPolicy2`/`INetFwRule`/`IEnumVARIANT`, cero `netsh.exe`/PowerShell) + trazador **ETW Kernel** en Windows (`EVENT_TRACE_FLAG_NETWORK_TCPIP` para bytes exactos por socket y destinos UDP/QUIC reales) + backend y lector nativo **`nftables`** en Linux (`table inet netpulse` IPv4+IPv6 con fallback a `iptables`) + tests unitarios de parsers ETW y `nftables`
+- [ ] Contabilidad por socket en Linux vía eBPF / cgroup v2 (y migración opcional a WFP kernel en Windows)
 - [ ] Persistencia histórica de tráfico en SQLite (`24h / 7d / 30d` para el gráfico GlassWire)
 - [ ] Firma automática de instaladores Windows con SignPath Foundation al recibir aprobación
 - [ ] Iconos reales de ejecutables de Windows (`.exe` → PNG base64 cacheado)
@@ -56,3 +57,4 @@
 - **2027-01-02 (Gemini):** Publicada `v0.4.0` (System Tray, Firewall History & OS Rules, NetPulse Shield DNS Sinkhole, fix GeoIP Puerto Rico).
 - **2027-01-02 (Gemini — v0.4.1):** Resueltos los 28 issues abiertos por `frifrajr` (`#1`–`#28`), ampliada la lista offline con endpoints específicos (`acscdn.com`, `histats.com`, `cloudflareinsights.com`), cargador local `.txt`, monitor DNS en vivo con bloqueo en 1 clic, instancia única, TCP `:53` y canary anti-DoH.
 - **2027-01-02 (Gemini — v0.5.0):** Añadido colector UDP en Windows (`GetExtendedUdpTable` IPv4/IPv6), suite real de tests unitarios Rust en CI (`cargo test --lib`), diagnósticos visibles (`EngineStatus.warnings`), transparencia técnica en `README.md` y resueltos los 3 issues finales (`#29`, `#30`, `#31`).
+- **2027-01-02 (Gemini — v0.6.0):** Blindaje del motor central: Windows Defender Firewall migrado a COM nativo (`INetFwPolicy2`/`INetFwRule`/`IEnumVARIANT` sin `netsh.exe` ni PowerShell), trazador real **Windows ETW Kernel** (`EVENT_TRACE_FLAG_NETWORK_TCPIP` con `EVENT_TRACE_SYSTEM_LOGGER_MODE`) para `rxBps`/`txBps` exactos por socket y destinos remotos reales de UDP/QUIC, backend y lector nativo **Linux `nftables`** (`table inet netpulse`), tests unitarios cross-platform y aviso Beta honesto en `README.md`.
