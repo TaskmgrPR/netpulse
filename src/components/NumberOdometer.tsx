@@ -112,13 +112,16 @@ export const NumberOdometer: React.FC<NumberOdometerProps> = ({
               className={`odometer-slot relative inline-flex items-center justify-center overflow-hidden ${sizeStyles.slot}`}
               aria-hidden="true"
             >
-              <span className="h-[1em] leading-none overflow-hidden inline-block">
+              <span className="h-[1.1em] leading-[1.1em] overflow-hidden inline-block">
                 <span
                   className={`odometer-reel flex flex-col items-center ${digitColor}`}
-                  style={{ transform: `translateY(-${digit}em)` }}
+                  style={{ transform: `translateY(-${digit * 10}%)` }}
                 >
                   {DIGITS.map((d) => (
-                    <span key={d} className="h-[1em] leading-none flex items-center justify-center">
+                    <span
+                      key={d}
+                      className="h-[1.1em] leading-[1.1em] shrink-0 flex items-center justify-center"
+                    >
                       {d}
                     </span>
                   ))}
@@ -136,10 +139,13 @@ export const NumberOdometer: React.FC<NumberOdometerProps> = ({
           >
             <span
               className="odometer-reel flex flex-col items-center"
-              style={{ transform: `translateY(-${digit * 1.15}em)` }}
+              style={{ transform: `translateY(-${digit * 10}%)` }}
             >
               {DIGITS.map((d) => (
-                <span key={d} className="h-[1.15em] leading-[1.15em] flex items-center justify-center">
+                <span
+                  key={d}
+                  className="h-[1.15em] leading-[1.15em] shrink-0 flex items-center justify-center"
+                >
                   {d}
                 </span>
               ))}

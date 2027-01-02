@@ -69,9 +69,9 @@ export const TrafficSparkBar: React.FC<TrafficSparkBarProps> = ({
   const latest = coords[coords.length - 1] ?? null;
 
   return (
-    <div className="shrink-0 glass-panel border-x-0 border-b-0 z-20 transition-all">
+    <div className="shrink-0 bg-[#0C0D10] border-t border-white/[0.07] z-20 transition-all">
       {/* Header strip */}
-      <div className="h-9 px-4 flex items-center justify-between text-xs border-b border-slate-800/70">
+      <div className="h-9 px-4 flex items-center justify-between text-xs border-b border-white/[0.05]">
         <button
           onClick={onToggleExpand}
           className="flex items-center gap-2 text-slate-300 hover:text-white cursor-pointer"
@@ -144,7 +144,7 @@ export const TrafficSparkBar: React.FC<TrafficSparkBarProps> = ({
                   y1={y}
                   x2={width}
                   y2={y}
-                  stroke="rgba(148,163,184,0.08)"
+                  stroke="rgba(255,255,255,0.045)"
                   strokeDasharray="3 5"
                 />
               );
@@ -192,7 +192,7 @@ export const TrafficSparkBar: React.FC<TrafficSparkBarProps> = ({
                     stroke="rgba(245, 158, 11, 0.5)"
                     strokeDasharray="2 2"
                   />
-                  <circle cx={c.x} cy={c.rxY} r="4.5" fill="#F59E0B" stroke="#070A10" strokeWidth="1.5" />
+                  <circle cx={c.x} cy={c.rxY} r="4.5" fill="#F59E0B" stroke="#08090A" strokeWidth="1.5" />
                 </g>
               );
             })}
@@ -208,8 +208,8 @@ export const TrafficSparkBar: React.FC<TrafficSparkBarProps> = ({
                   stroke="rgba(226, 232, 240, 0.35)"
                   strokeWidth="1"
                 />
-                <circle cx={hovered.x} cy={hovered.rxY} r="4" fill="#22D3EE" stroke="#070A10" strokeWidth="1.5" />
-                <circle cx={hovered.x} cy={hovered.txY} r="3.5" fill="#10B981" stroke="#070A10" strokeWidth="1.5" />
+                <circle cx={hovered.x} cy={hovered.rxY} r="4" fill="#22D3EE" stroke="#08090A" strokeWidth="1.5" />
+                <circle cx={hovered.x} cy={hovered.txY} r="3.5" fill="#10B981" stroke="#08090A" strokeWidth="1.5" />
               </g>
             )}
           </svg>

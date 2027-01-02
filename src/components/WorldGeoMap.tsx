@@ -626,7 +626,7 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
   const mmdbLoaded = Boolean(engineStatus?.geoipLoaded);
 
   return (
-    <div className="relative w-full h-full flex flex-col bg-[#05080F] overflow-hidden select-none">
+    <div className="relative w-full h-full flex flex-col bg-[#08090A] overflow-hidden select-none">
       {/* Header badge (Top-Left) */}
       <div className="absolute top-3.5 left-4 z-10 flex flex-wrap items-center gap-2.5 px-3 py-1.5 rounded-xl glass-panel text-xs">
         <Globe2 className="w-4 h-4 text-cyan-400" />
@@ -794,23 +794,23 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
         >
           <defs>
             <radialGradient id="oceanGrad" cx="50%" cy="46%" r="60%">
-              <stop offset="0%" stopColor="#0C172B" />
-              <stop offset="70%" stopColor="#070D19" />
-              <stop offset="100%" stopColor="#04070D" />
+              <stop offset="0%" stopColor="#101217" />
+              <stop offset="68%" stopColor="#090A0D" />
+              <stop offset="100%" stopColor="#060709" />
             </radialGradient>
           </defs>
 
           <path
             d={SPHERE_PATH}
             fill="url(#oceanGrad)"
-            stroke="rgba(56, 189, 248, 0.22)"
+            stroke="rgba(255, 255, 255, 0.09)"
             strokeWidth={0.9 * invScale}
           />
 
           <path
             d={GRATICULE_PATH}
             fill="none"
-            stroke="rgba(148, 163, 184, 0.08)"
+            stroke="rgba(255, 255, 255, 0.04)"
             strokeWidth={0.55 * invScale}
           />
 
@@ -824,18 +824,18 @@ export const WorldGeoMap: React.FC<WorldGeoMapProps> = ({
                   : status === "suspicious"
                     ? "rgba(245, 158, 11, 0.20)"
                     : status === "active"
-                      ? "rgba(34, 211, 238, 0.16)"
+                      ? "rgba(34, 211, 238, 0.13)"
                       : isHov
-                        ? "#182742"
-                        : "#10192B";
+                        ? "#1E212B"
+                        : "#15171D";
               const stroke =
                 status === "blocked"
                   ? "rgba(244, 63, 94, 0.55)"
                   : status === "active"
-                    ? "rgba(56, 189, 248, 0.48)"
+                    ? "rgba(34, 211, 238, 0.42)"
                     : isHov
-                      ? "rgba(125, 211, 252, 0.45)"
-                      : "rgba(56, 189, 248, 0.19)";
+                      ? "rgba(255, 255, 255, 0.26)"
+                      : "rgba(255, 255, 255, 0.09)";
 
               return (
                 <path

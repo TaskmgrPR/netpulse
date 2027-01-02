@@ -548,8 +548,8 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       tile.height = rounded;
       const tctx = tile.getContext("2d");
       if (!tctx) return null;
-      tctx.fillStyle = "rgba(148, 163, 184, 0.085)";
-      tctx.fillRect(0, 0, 1.5, 1.5);
+      tctx.fillStyle = "rgba(255, 255, 255, 0.055)";
+      tctx.fillRect(0, 0, 1.4, 1.4);
       cachedGridSpacing = rounded;
       cachedGridPattern = ctx.createPattern(tile, "repeat");
       return cachedGridPattern;
@@ -635,7 +635,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
       ctx.save();
       ctx.scale(dpr, dpr);
 
-      // Cached deep obsidian radial backdrop (rebuilt only on resize)
+      // Cached Linear matte charcoal radial backdrop (rebuilt only on resize)
       if (!cachedBgGrad || cachedBgW !== width || cachedBgH !== height) {
         cachedBgW = width;
         cachedBgH = height;
@@ -647,9 +647,9 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           height * 0.48,
           Math.max(width, height) * 0.72
         );
-        g.addColorStop(0, "#0C1322");
-        g.addColorStop(0.55, "#080C15");
-        g.addColorStop(1, "#05070C");
+        g.addColorStop(0, "#0F1116");
+        g.addColorStop(0.55, "#090A0D");
+        g.addColorStop(1, "#07080A");
         cachedBgGrad = g;
       }
       ctx.fillStyle = cachedBgGrad;
@@ -688,14 +688,14 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.font = '500 10px "JetBrains Mono", monospace';
-        ctx.fillStyle = "rgba(148, 163, 184, 0.34)";
+        ctx.fillStyle = "rgba(138, 143, 152, 0.42)";
         ctx.textAlign = "center";
         ctx.fillText(label, 0, -r - 8);
         ctx.restore();
       };
 
-      drawOrbitRing(orb.inner, "APLICACIONES ACTIVAS", "rgba(56, 189, 248, 0.12)");
-      drawOrbitRing(orb.outer, "HOSTS REMOTOS (GEOIP) & RED LOCAL (LAN)", "rgba(129, 140, 248, 0.10)");
+      drawOrbitRing(orb.inner, "APLICACIONES ACTIVAS", "rgba(255, 255, 255, 0.08)");
+      drawOrbitRing(orb.outer, "HOSTS REMOTOS (GEOIP) & RED LOCAL (LAN)", "rgba(255, 255, 255, 0.06)");
 
       // Subtle radar sweep pulse from center
       const pulsePhase = (timeMs * 0.00024) % 1;
@@ -863,7 +863,7 @@ export const NetworkMapCanvas: React.FC<NetworkMapCanvasProps> = ({
           ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
         }
 
-        ctx.fillStyle = isFocused || isSelected ? "#132038" : "#0D1526";
+        ctx.fillStyle = isFocused || isSelected ? "#181B23" : "#111318";
         ctx.fill();
 
         ctx.lineWidth = isSelected || isFocused ? 2.6 : 1.7;
