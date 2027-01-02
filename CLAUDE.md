@@ -1,6 +1,6 @@
-# CLAUDE.md — Guía del Backend Nativo en Rust (Windows & Linux)
+# CLAUDE.md — Guía del Backend Nativo en Rust (LumenVein · Windows & Linux)
 
-Guía de arquitectura y mantenimiento del backend nativo de **NetPulse** en `src-tauri/` (actualizado a `v0.6.0`).
+Guía de arquitectura y mantenimiento del backend nativo de **LumenVein** *(antes NetPulse)* en `src-tauri/` (actualizado a `v0.7.0`).
 
 ## Estructura de Módulos (`src-tauri/src/`)
 Los dispatchers en `src-tauri/src/collectors/` delegan por `#[cfg(target_os = "windows")]` y `#[cfg(target_os = "linux")]`:
@@ -19,7 +19,7 @@ Los dispatchers en `src-tauri/src/collectors/` delegan por `#[cfg(target_os = "w
 
 ### 3. Compartido (`engine.rs`, `lib.rs`, `collectors/geoip.rs`, `collectors/shield.rs`, `collectors/blocklist_data.rs`, `collectors/storage.rs`)
 - **GeoIP 100% offline (`geoip.rs`):** `maxminddb` opcional (`GeoLite2-City.mmdb` / `GeoLite2-ASN.mmdb`) + base embebida IPv4/IPv6 + worker rDNS acotado. **Prohibido** añadir llamadas HTTP externas para GeoIP.
-- **NetPulse Shield (`shield.rs` + `blocklist_data.rs`):** DNS Sinkhole dual-stack UDP + TCP `:53`, cargador local `.txt`/`.hosts`/AdGuard, canary anti-DoH, roaming de NIC/Wi-Fi y restauración crash-safe.
+- **LumenVein Shield (`shield.rs` + `blocklist_data.rs`):** DNS Sinkhole dual-stack UDP + TCP `:53`, cargador local `.txt`/`.hosts`/AdGuard (hasta 900,000 dominios con detección de archivos HTML), lista embebida ampliada (+150 portales adultos), canary anti-DoH, roaming de NIC/Wi-Fi y restauración crash-safe.
 - **Motor 1 Hz y Tray (`engine.rs` + `lib.rs`):** emite `netpulse://snapshot`, `netpulse://alert` y `netpulse://engine-status`, con `tauri-plugin-single-instance`, bandeja del sistema opt-in y hooks de limpieza al salir.
 
 ## Reglas de Coordinación y Calidad

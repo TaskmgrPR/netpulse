@@ -1,6 +1,6 @@
-# NetPulse — Data & IPC Contract (`CONTRACT.md`)
+# LumenVein — Data & IPC Contract (`CONTRACT.md`)
 
-Este archivo define el **contrato único de verdad** entre el Frontend (`src/types/telemetry.ts`) y el Backend Rust (`src-tauri/src/models.rs`).
+Este archivo define el **contrato único de verdad** entre el Frontend (`src/types/telemetry.ts`) y el Backend Rust (`src-tauri/src/models.rs`) para **LumenVein** *(anteriormente NetPulse; los nombres de canales IPC `netpulse://*` se mantienen por estabilidad interna)*.
 
 > **Regla de oro:** Cualquier cambio en nombres de campos, tipos o nombres de eventos/comandos debe actualizarse en los 3 lugares: `CONTRACT.md`, `src/types/telemetry.ts` y `src-tauri/src/models.rs`.
 
@@ -190,7 +190,7 @@ export interface LanScanResult {
 
 ---
 
-## 3. Extensiones v0.4.0 / v0.4.1 (Firewall History, OS Rules, NetPulse Shield & System Tray)
+## 3. Extensiones v0.4.0 → v0.7.0 (Firewall History, OS Rules, Shield DNS, ETW, nftables & System Tray)
 
 ### Eventos adicionales (Backend → Frontend)
 - `netpulse://engine-status` → `EngineStatus` (emitido cuando `TelemetryEngine::new()` termina de inicializar privilegios/GeoIP).
@@ -204,9 +204,9 @@ export interface LanScanResult {
 |---|---|---|---|
 | `get_firewall_history` | `{}` | `FirewallHistoryEntry[]` | Devuelve el historial local persistente de bloqueos/desbloqueos. |
 | `clear_firewall_history` | `{}` | `PolicyResult` | Limpia el historial local persistente. |
-| `get_os_blocked_rules` | `{}` | `OsFirewallRulesResponse` | Lee reglas de bloqueo activas en Windows Firewall (COM) o Linux (`iptables-save`/`ip6tables-save`). |
-| `remove_os_netpulse_rule` | `{ ruleName: string }` | `PolicyResult` | Elimina de forma segura una regla `NetPulse_*` (y su par `_OUT`/`_IN`) reconciliando el estado en memoria. |
-| `get_shield_status` | `{}` | `ShieldStatus` | Devuelve estado, contadores exactos, listas `.txt` cargadas y monitor DNS en vivo. |
+| `get_os_blocked_rules` | `{}` | `OsFirewallRulesResponse` | Lee reglas de bloqueo activas en Windows Firewall (COM nativo `INetFwPolicy2`/`IEnumVARIANT`) o Linux (`nft list ruleset` + `iptables-save`/`ip6tables-save` deduplicado). |
+| `remove_os_netpulse_rule` | `{ ruleName: string }` | `PolicyResult` | Elimina de forma segura una regla `NetPulse_*` (y su par `_OUT`/`_IN`) vía COM en Windows o `nftables`/`iptables` en Linux, reconciliando el estado en memoria. |
+| `get_shield_status` | `{}` | `ShieldStatus` | Devuelve estado, contadores exactos, listas `.txt` cargadas (hasta 900,000 dominios) y monitor DNS en vivo. |
 | `set_shield_enabled` | `{ enabled: boolean }` | `PolicyResult` | Activa/desactiva el DNS Sinkhole local (`127.0.0.1:53` + `[::1]:53`) con respaldo y restauración segura del DNS. |
 | `update_shield_categories` | `{ categories: ShieldCategories }` | `ShieldStatus` | Actualiza categorías activas del Escudo Web en caliente. |
 | `add_shield_custom_domain` | `{ domain: string }` | `PolicyResult` | Valida (RFC 1123, rechaza sufijos públicos) y añade un dominio a la lista personalizada. |
