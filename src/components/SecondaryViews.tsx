@@ -36,6 +36,7 @@ interface AppsViewProps {
   loadingOsRules: boolean;
   onRefreshOsRules: () => void;
   onRemoveOsNetpulseRule: (ruleName: string) => void;
+  onQuickUnblockHistoryEntry: (entry: FirewallHistoryEntry) => void;
   onClearFirewallHistory: () => void;
 }
 
@@ -51,6 +52,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
   loadingOsRules,
   onRefreshOsRules,
   onRemoveOsNetpulseRule,
+  onQuickUnblockHistoryEntry,
   onClearFirewallHistory,
 }) => {
   const [subTab, setSubTab] = useState<FirewallSubTab>("active");
@@ -382,11 +384,22 @@ export const AppsView: React.FC<AppsViewProps> = ({
                         <div className="text-[11px] text-slate-300 mt-1">{item.message}</div>
                       </div>
                     </div>
-                    <div className="text-right shrink-0 font-mono-num text-[11px] text-slate-400">
-                      <div>{formatClockTime(item.timestampMs)}</div>
-                      <div className="text-[10px] text-slate-500">
-                        {new Date(item.timestampMs).toLocaleDateString()}
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      <div className="text-right font-mono-num text-[11px] text-slate-400">
+                        <div>{formatClockTime(item.timestampMs)}</div>
+                        <div className="text-[10px] text-slate-500">
+                          {new Date(item.timestampMs).toLocaleDateString()}
+                        </div>
                       </div>
+                      {item.action === "block" && item.success && (
+                        <button
+                          onClick={() => onQuickUnblockHistoryEntry(item)}
+                          title="Desbloquear rápidamente este objetivo"
+                          className="px-2.5 py-1 rounded-lg text-[10px] font-medium bg-emerald-500/15 hover:bg-emerald-500/28 border border-emerald-400/35 text-emerald-200 cursor-pointer"
+                        >
+                          Desbloquear
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, RwLock};
+
+static FW_HIST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use crate::collectors::firewall;
 use crate::collectors::lan;
@@ -35,7 +37,8 @@ impl AppState {
         let now = now_ms();
         let settings = storage::load_settings();
         let history = storage::load_firewall_history();
-        let shield = Arc::new(ShieldManager::new_with_crash_recovery());
+        // Issue #13: Non-blocking lazy init; crash DNS recovery & .txt blocklists run async in `setup`
+        let shield = Arc::new(ShieldManager::new_lazy());
 
         Self {
             latest_snapshot: RwLock::new(TelemetrySnapshot {
@@ -156,8 +159,9 @@ pub async fn set_app_firewall_policy(
     }
 
     let ts = now_ms();
+    let seq = FW_HIST_SEQ.fetch_add(1, Ordering::Relaxed);
     let entry = FirewallHistoryEntry {
-        id: format!("fwh-app-{}", ts),
+        id: format!("fwh-app-{}-{}", ts, seq),
         timestamp_ms: ts,
         target_type: "app".to_string(),
         target: verified_exe,
@@ -216,8 +220,9 @@ pub async fn set_host_block(
     }
 
     let ts = now_ms();
+    let seq = FW_HIST_SEQ.fetch_add(1, Ordering::Relaxed);
     let entry = FirewallHistoryEntry {
-        id: format!("fwh-ip-{}", ts),
+        id: format!("fwh-ip-{}-{}", ts, seq),
         timestamp_ms: ts,
         target_type: "ip".to_string(),
         target: canonical_ip.clone(),
@@ -291,18 +296,49 @@ pub async fn remove_os_netpulse_rule(
             .map(|rest| rest.parse::<std::net::IpAddr>().is_ok())
             .unwrap_or(false);
 
-    // Reconcile in-memory firewall state if this rule matched a tracked IP
-    if res.success && is_ip_rule {
-        if let Some(ip_part) = rule_name.strip_prefix("NetPulse_") {
-            if let Ok(ip) = ip_part.parse::<std::net::IpAddr>() {
-                state.blocked_ips.write().await.remove(&ip.to_string());
+    // Issue #6: Reconcile in-memory `blocked_ips` and `app_policies` on BOTH Windows (FNV-1a hash) and Linux!
+    if res.success {
+        if is_ip_rule {
+            if let Some(ip_part) = rule_name.strip_prefix("NetPulse_") {
+                if let Ok(ip) = ip_part.parse::<std::net::IpAddr>() {
+                    state.blocked_ips.write().await.remove(&ip.to_string());
+                }
+            }
+            if let Some(hash_part) = extract_netpulse_rule_hash(&rule_name, "NetPulse_Block_IP_") {
+                let mut blocked = state.blocked_ips.write().await;
+                blocked.retain(|ip| firewall::rule_hash_hex(ip) != hash_part);
+            }
+        } else if let Some(hash_part) = extract_netpulse_rule_hash(&rule_name, "NetPulse_Block_App_") {
+            let known = state.known_apps.read().await;
+            let matching_ids: Vec<String> = known
+                .iter()
+                .filter(|(_, (exe_path, _))| {
+                    if firewall::rule_hash_hex(exe_path) == hash_part {
+                        return true;
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(exe_path) {
+                        let s = canon.to_string_lossy();
+                        let norm = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+                        if firewall::rule_hash_hex(norm) == hash_part {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            drop(known);
+            let mut policies = state.app_policies.write().await;
+            for id in matching_ids {
+                policies.insert(id, FirewallPolicy::Allow);
             }
         }
     }
 
     let ts = now_ms();
+    let seq = FW_HIST_SEQ.fetch_add(1, Ordering::Relaxed);
     let entry = FirewallHistoryEntry {
-        id: format!("fwh-rule-{}", ts),
+        id: format!("fwh-rule-{}-{}", ts, seq),
         timestamp_ms: ts,
         target_type: if is_ip_rule { "ip" } else { "app" }.to_string(),
         target: rule_name.clone(),
@@ -457,4 +493,17 @@ pub async fn set_minimize_to_tray(
     };
     let _ = storage::save_settings(&settings);
     Ok(settings)
+}
+
+fn extract_netpulse_rule_hash<'a>(rule_name: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = rule_name.strip_prefix(prefix)?;
+    let hash = rest
+        .strip_suffix("_OUT")
+        .or_else(|| rest.strip_suffix("_IN"))
+        .unwrap_or(rest);
+    if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hash)
+    } else {
+        None
+    }
 }

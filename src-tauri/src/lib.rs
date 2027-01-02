@@ -5,16 +5,54 @@ pub mod models;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "windows")]
+use std::sync::OnceLock;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
+#[cfg(target_os = "windows")]
+use crate::collectors::shield::ShieldManager;
 use crate::commands::{now_ms, AppState};
 use crate::engine::TelemetryEngine;
+
+#[cfg(target_os = "windows")]
+static WINDOWS_SHUTDOWN_SHIELD: OnceLock<Arc<ShieldManager>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn windows_ctrl_handler(ctrl_type: u32) -> windows::Win32::Foundation::BOOL {
+    use windows::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    if matches!(
+        ctrl_type,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        if let Some(shield) = WINDOWS_SHUTDOWN_SHIELD.get() {
+            shield.restore_dns_on_exit_sync();
+        }
+    }
+    windows::Win32::Foundation::BOOL(0)
+}
+
+#[cfg(target_os = "windows")]
+fn register_windows_shutdown_hook(shield: Arc<ShieldManager>) {
+    let _ = WINDOWS_SHUTDOWN_SHIELD.set(shield);
+    unsafe {
+        let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(
+            Some(windows_ctrl_handler),
+            true,
+        );
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = Arc::new(AppState::new_live());
+
+    #[cfg(target_os = "windows")]
+    register_windows_shutdown_hook(app_state.shield.clone());
+
     let state_for_setup = app_state.clone();
     let state_for_win = app_state.clone();
     let state_for_exit = app_state.clone();
@@ -35,9 +73,10 @@ pub fn run() {
         })
         .setup(move |app| {
             // Configure native System Tray icon & quick menu (Windows & Linux)
+            // Issue #16: Label tray pause accurately as pausing live UI updates
             let item_show = MenuItemBuilder::with_id("tray_show", "Abrir NetPulse").build(app)?;
             let item_pause =
-                MenuItemBuilder::with_id("tray_pause", "Pausar / Reanudar monitoreo")
+                MenuItemBuilder::with_id("tray_pause", "Pausar / Reanudar vista en vivo")
                     .build(app)?;
             let item_quit =
                 MenuItemBuilder::with_id("tray_quit", "Salir de NetPulse").build(app)?;
@@ -90,16 +129,41 @@ pub fn run() {
                 .tray_available
                 .store(tray_ok, Ordering::Relaxed);
 
-            // Spawn Ctrl+C signal guard so terminal termination (`sudo netpulse` on Linux) restores DNS cleanly
+            // Issue #13: Run Shield crash recovery & local `.txt` blocklist loading asynchronously off main thread
+            let shield_init_ref = state_for_setup.shield.clone();
+            let handle_for_shield = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                shield_init_ref.run_startup_init(handle_for_shield).await;
+            });
+
+            // Issue #2: Handle SIGINT, SIGTERM, AND SIGHUP on Linux so logout/kill/shutdown restores DNS cleanly
             #[cfg(target_os = "linux")]
             {
                 let shield_sig = state_for_setup.shield.clone();
                 let handle_sig = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        shield_sig.restore_dns_on_exit_sync();
-                        handle_sig.exit(0);
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut sigterm = signal(SignalKind::terminate()).ok();
+                    let mut sighup = signal(SignalKind::hangup()).ok();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                        _ = async {
+                            if let Some(ref mut s) = sighup {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
                     }
+                    shield_sig.restore_dns_on_exit_sync();
+                    handle_sig.exit(0);
                 });
             }
 
@@ -116,8 +180,24 @@ pub fn run() {
                     let mut st = state.engine_status.write().await;
                     *st = initial_status.clone();
                 }
-                // Notify frontend once real elevated/GeoIP status is ready (fixes startup race)
                 let _ = handle.emit("netpulse://engine-status", &initial_status);
+
+                // Issue #10: Sync existing NetPulse_* IP block rules from the OS firewall into `blocked_ips` at startup
+                if let Ok(os_rules) = crate::collectors::firewall::list_os_blocked_rules().await {
+                    let mut blocked_set = state.blocked_ips.write().await;
+                    for r in os_rules.rules {
+                        if r.source == "netpulse" {
+                            if let Some(ref addr_str) = r.remote_addresses {
+                                for token in addr_str.split(',') {
+                                    let clean_ip = token.split('/').next().unwrap_or("").trim();
+                                    if let Ok(ip) = clean_ip.parse::<std::net::IpAddr>() {
+                                        blocked_set.insert(ip.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let engine = Arc::new(Mutex::new(engine));
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -129,7 +209,6 @@ pub fn run() {
                     let ts = now_ms();
                     let eng_ref = engine.clone();
 
-                    // Run synchronous OS socket /proc and Win32 sampling on Tokio's blocking pool
                     let tick_result = tokio::task::spawn_blocking(move || {
                         let mut guard = eng_ref
                             .lock()
@@ -188,7 +267,7 @@ pub fn run() {
         .expect("error while building NetPulse Tauri application");
 
     app.run(move |_app_handle, event| {
-        if let RunEvent::Exit = event {
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
             state_for_exit.shield.restore_dns_on_exit_sync();
         }
     });

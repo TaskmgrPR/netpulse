@@ -186,3 +186,131 @@ export interface LanScanResult {
   durationMs: number;
 }
 ```
+
+---
+
+## 3. Extensiones v0.4.0 / v0.4.1 (Firewall History, OS Rules, NetPulse Shield & System Tray)
+
+### Eventos adicionales (Backend → Frontend)
+- `netpulse://engine-status` → `EngineStatus` (emitido cuando `TelemetryEngine::new()` termina de inicializar privilegios/GeoIP).
+- `netpulse://firewall-history` → `FirewallHistoryEntry[]` (emitido tras cada bloqueo/permiso o eliminación de regla).
+- `netpulse://shield-status` → `ShieldStatus` (emitido con throttle a ~250–400 ms durante consultas DNS y tras cambios de configuración).
+- `netpulse://tray-toggle-pause` → `void` (emitido desde el menú del System Tray para pausar/reanudar la vista en vivo).
+
+### Comandos adicionales (`invoke()`)
+
+| Command | Args (JSON) | Return Type | Descripción |
+|---|---|---|---|
+| `get_firewall_history` | `{}` | `FirewallHistoryEntry[]` | Devuelve el historial local persistente de bloqueos/desbloqueos. |
+| `clear_firewall_history` | `{}` | `PolicyResult` | Limpia el historial local persistente. |
+| `get_os_blocked_rules` | `{}` | `OsFirewallRulesResponse` | Lee reglas de bloqueo activas en Windows Firewall (COM) o Linux (`iptables-save`/`ip6tables-save`). |
+| `remove_os_netpulse_rule` | `{ ruleName: string }` | `PolicyResult` | Elimina de forma segura una regla `NetPulse_*` (y su par `_OUT`/`_IN`) reconciliando el estado en memoria. |
+| `get_shield_status` | `{}` | `ShieldStatus` | Devuelve estado, contadores exactos, listas `.txt` cargadas y monitor DNS en vivo. |
+| `set_shield_enabled` | `{ enabled: boolean }` | `PolicyResult` | Activa/desactiva el DNS Sinkhole local (`127.0.0.1:53` + `[::1]:53`) con respaldo y restauración segura del DNS. |
+| `update_shield_categories` | `{ categories: ShieldCategories }` | `ShieldStatus` | Actualiza categorías activas del Escudo Web en caliente. |
+| `add_shield_custom_domain` | `{ domain: string }` | `PolicyResult` | Valida (RFC 1123, rechaza sufijos públicos) y añade un dominio a la lista personalizada. |
+| `remove_shield_custom_domain` | `{ domain: string }` | `PolicyResult` | Normaliza y quita un dominio de la lista personalizada. |
+| `reload_shield_blocklists` | `{}` | `PolicyResult` | Recarga archivos `.txt`/`.list`/`.hosts` locales desde `blocklists/`. |
+| `reset_shield_stats` | `{}` | `ShieldStatus` | Reinicia los contadores y registro del Escudo Web. |
+| `test_shield_block` | `{}` | `PolicyResult` | Envía una consulta DNS real de prueba a `127.0.0.1:53`. |
+| `get_app_settings` | `{}` | `AppSettings` | Devuelve preferencias locales (`minimizeToTray`, `trayAvailable`). |
+| `set_minimize_to_tray` | `{ enabled: boolean }` | `AppSettings` | Activa o desactiva minimizar a la bandeja del sistema (solo si `trayAvailable`). |
+
+```ts
+export interface FirewallHistoryEntry {
+  id: string;
+  timestampMs: number;
+  targetType: "app" | "ip";
+  target: string;
+  displayName: string;
+  action: "block" | "allow";
+  platform: string;
+  success: boolean;
+  message: string;
+}
+
+export interface OsBlockedRule {
+  id: string;
+  name: string;
+  direction: "outbound" | "inbound" | "both";
+  program?: string;
+  remoteAddresses?: string;
+  protocol: string;
+  enabled: boolean;
+  source: "netpulse" | "system";
+  canRemove: boolean;
+}
+
+export interface OsFirewallRulesResponse {
+  supported: boolean;
+  platform: string;
+  rules: OsBlockedRule[];
+  message?: string;
+}
+
+export interface ShieldCategories {
+  malwarePhishing: boolean;
+  scamsSuspicious: boolean;
+  trackers: boolean;
+  adult: boolean;
+}
+
+export interface ShieldCategoryCounts {
+  malwarePhishing: number;
+  scamsSuspicious: number;
+  trackers: number;
+  adult: number;
+  custom: number;
+  imported: number;
+}
+
+export interface ShieldDomainCount {
+  domain: string;
+  category: string;
+  hits: number;
+}
+
+export interface ShieldBlockEvent {
+  id: string;
+  timestampMs: number;
+  domain: string;
+  category: string;
+  queryType: string;
+}
+
+export interface ShieldQueryEvent {
+  id: string;
+  timestampMs: number;
+  domain: string;
+  queryType: string;
+  blocked: boolean;
+  category?: string;
+}
+
+export interface ShieldStatus {
+  enabled: boolean;
+  activeListening: boolean;
+  ipv6Protected: boolean;
+  recoveryPending: boolean;
+  listenAddr: string;
+  upstreamDns: string;
+  categories: ShieldCategories;
+  customDomains: string[];
+  bundledDomainCount: number;
+  importedDomainCount: number;
+  importedFileCount: number;
+  blocklistsDir: string;
+  totalQueriesSeen: number;
+  totalBlocked: number;
+  categoryCounts: ShieldCategoryCounts;
+  topBlockedDomains: ShieldDomainCount[];
+  recentEvents: ShieldBlockEvent[];
+  recentQueries: ShieldQueryEvent[];
+  message?: string;
+}
+
+export interface AppSettings {
+  minimizeToTray: boolean;
+  trayAvailable: boolean;
+}
+```

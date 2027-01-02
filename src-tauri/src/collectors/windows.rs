@@ -853,9 +853,18 @@ pub async fn apply_app_policy(
             FirewallPolicy::Allow => {
                 let ok_out = delete_rule_if_present(&netsh, &rule_out);
                 let ok_in = delete_rule_if_present(&netsh, &rule_in);
+                // Issue #14: Also clean up legacy v0.3.1 rules hashed from the non-canonical path if different
+                let raw_hash = fnv1a_hex(exe_owned.trim());
+                let mut ok_legacy = true;
+                if raw_hash != hash {
+                    let legacy_out = format!("NetPulse_Block_App_{}_OUT", raw_hash);
+                    let legacy_in = format!("NetPulse_Block_App_{}_IN", raw_hash);
+                    ok_legacy = delete_rule_if_present(&netsh, &legacy_out)
+                        && delete_rule_if_present(&netsh, &legacy_in);
+                }
                 PolicyResult {
-                    success: ok_out && ok_in,
-                    message: if ok_out && ok_in {
+                    success: ok_out && ok_in && ok_legacy,
+                    message: if ok_out && ok_in && ok_legacy {
                         format!("Windows Firewall: tráfico permitido nuevamente para {}", validated_exe)
                     } else {
                         format!(
@@ -1028,7 +1037,8 @@ pub async fn list_os_blocked_rules() -> Result<crate::models::OsFirewallRulesRes
         use serde::Deserialize;
         use crate::models::{OsBlockedRule, OsFirewallRulesResponse};
 
-        const READ_RULES_SCRIPT: &str = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        // Issue #7: UTF8Encoding($false) avoids UTF-8 BOM in Windows PowerShell 5.1
+        const READ_RULES_SCRIPT: &str = r#"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 $fw = New-Object -ComObject HNetCfg.FwPolicy2
 $list = New-Object System.Collections.ArrayList
 foreach ($r in $fw.Rules) {
@@ -1096,7 +1106,8 @@ ConvertTo-Json -InputObject @($list) -Compress -Depth 2"#;
             };
         }
 
-        let stdout_trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stdout_raw = String::from_utf8_lossy(&output.stdout);
+        let stdout_trimmed = stdout_raw.trim().trim_start_matches('\u{FEFF}').trim().to_string();
         if stdout_trimmed.is_empty() {
             return OsFirewallRulesResponse {
                 supported: true,

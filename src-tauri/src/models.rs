@@ -252,7 +252,7 @@ pub struct OsFirewallRulesResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ShieldCategories {
     pub malware_phishing: bool,
     pub scams_suspicious: bool,
@@ -339,7 +339,7 @@ pub struct ShieldStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
@@ -353,7 +353,8 @@ fn default_true() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            minimize_to_tray: true,
+            // Issue #16: default false so closing (X) exits predictably unless user opts into tray minimize
+            minimize_to_tray: false,
             tray_available: true,
         }
     }

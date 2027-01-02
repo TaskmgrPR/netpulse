@@ -2,6 +2,16 @@
 
 use crate::models::{FirewallPolicy, OsFirewallRulesResponse, PolicyResult};
 
+/// Deterministic 64-bit FNV-1a hex digest shared between Windows rule naming and IPC state reconciliation (issue #6).
+pub fn rule_hash_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.to_lowercase().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
 pub async fn apply_app_policy(
     app_id: &str,
     exe_path: &str,

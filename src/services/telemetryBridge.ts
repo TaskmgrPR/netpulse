@@ -42,7 +42,7 @@ export class TelemetryBridge {
 
   // Demo state for browser preview mode
   private demoHistory: FirewallHistoryEntry[] = [];
-  private demoSettings: AppSettings = { minimizeToTray: true, trayAvailable: true };
+  private demoSettings: AppSettings = { minimizeToTray: false, trayAvailable: true };
   private demoShield: ShieldStatus = {
     enabled: false,
     activeListening: false,

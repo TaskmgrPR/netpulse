@@ -5,40 +5,45 @@
 - [x] Definir contrato IPC (Tauri Events + Commands + tipos JSON) en `CONTRACT.md`
 - [x] Crear guía de colaboración `CLAUDE.md` y `AGENTS.md`
 - [x] Inicializar proyecto Tauri v2 + React + TypeScript + Vite
-- [x] Crear stubs Rust (`src-tauri/src/models.rs`, `commands.rs`, `collectors/*.rs`) listos para Claude
+- [x] Crear stubs Rust (`src-tauri/src/models.rs`, `commands.rs`, `collectors/*.rs`)
 
 ## Fase 1 — Frontend Visual: Network Map GlassWire × Portmaster (Gemini)
 - [x] Crear `src/types/telemetry.ts` (espejo 1:1 de `CONTRACT.md`)
 - [x] Crear `src/services/telemetryBridge.ts` (auto-detección Tauri Live vs Demo Simulator)
 - [x] Crear `src/services/mockTelemetry.ts` (simulador realista en vivo para pruebas visuales)
-- [x] Implementar **Network Map Canvas** interactivo (High-DPI pan/zoom/drag, nodos PC → Apps → LAN/Remotos, paquetes animados en curvas Bézier, selección y resaltado de rutas)
-- [x] Implementar **World GeoIP Map** estilo Portmaster (mapa vectorial oscuro + arcos luminosos por país/ASN)
+- [x] Implementar **Network Map Canvas** interactivo (High-DPI pan/zoom/drag, nodos PC → Apps → LAN/Remotos, posiciones persistentes 60fps, paquetes animados en curvas Bézier, selección y resaltado de rutas)
+- [x] Implementar **World GeoIP Map** estilo Portmaster (cartografía offline Natural Earth 1:50m, arcos geodésicos, zoom 1200%, spiderfy y fijado manual de ubicación local)
 - [x] Implementar **Live Traffic Strip** estilo GlassWire (gráfico de área en tiempo real + pines de alertas)
 - [x] Implementar **Inspector Drawer** estilo Portmaster (detalle por App / Host / LAN + botón Bloquear/Permitir)
 - [x] Verificar compilación TypeScript + Vite (`npm run build`) y vista previa visual
 
-## Fase 2 — Backend Nativo Multiplataforma en Rust (Completado en v0.2.0)
+## Fase 2 — Backend Nativo Multiplataforma en Rust (v0.2.0 → v0.3.1)
 ### Windows (`src-tauri/src/collectors/windows.rs`)
-- [x] Conexiones TCP/UDP vía Windows IP Helper (`GetExtendedTcpTable` / `GetExtendedUdpTable`) + ruta de proceso (`QueryFullProcessImageNameW`)
+- [x] Conexiones TCP IPv4/IPv6 vía Windows IP Helper (`GetExtendedTcpTable` + `QueryFullProcessImageNameW` + RAII) *(parcial: falta colector UDP nativo `GetExtendedUdpTable`)*
 - [x] Consumo real `rxBps` / `txBps` vía `GetIfTable2` + `GetBestInterface` + ponderación por `GetProcessIoCounters`
-- [x] Escáner LAN (`GetIpNetTable` + `GetIpForwardTable` + OUI vendor)
-- [x] Reglas reales de bloqueo/permiso en Windows Firewall (`netsh advfirewall`, prefijo `NetPulse_`)
+- [x] Escáner LAN (`GetIpNetTable` + `GetIpForwardTable` + barrido `/24` acotado + OUI vendor)
+- [x] Reglas reales de bloqueo/permiso en Windows Firewall (`%SystemRoot%\System32\netsh.exe`, prefijo `NetPulse_`, rollback atómico, canonicalización)
 
 ### Linux (`src-tauri/src/collectors/linux.rs`)
-- [x] Conexiones TCP/UDP vía `/proc/net/{tcp,udp}` + inode→PID (`/proc/<pid>/fd` + `/proc/<pid>/exe`)
+- [x] Conexiones TCP/UDP IPv4/IPv6 vía `/proc/net/{tcp,tcp6,udp,udp6}` + inode→PID (`/proc/<pid>/fd` + `/proc/<pid>/exe`)
 - [x] Tráfico en vivo vía `/proc/net/dev` + ponderación por `/proc/<pid>/io`
-- [x] Escáner LAN (`/proc/net/arp` + `/proc/net/route` + OUI vendor)
-- [x] Reglas reales de bloqueo/permiso en `iptables` (comentario `NetPulse_`)
+- [x] Escáner LAN (`/proc/net/arp` + `/proc/net/route` + barrido `/24` acotado + OUI vendor)
+- [x] Reglas reales de bloqueo/permiso por IP en `iptables`/`ip6tables` con rutas absolutas (comentario `NetPulse_`)
 
 ### Compartido (`geoip.rs` + `oui.rs` + `engine.rs` + `lib.rs` + CI/CD)
 - [x] Configurar GitHub Actions CI (`ci.yml`) y Release multiplataforma Windows + Linux (`release.yml`) + iconos nativos
-- [x] Enriquecimiento GeoIP asíncrono con caché + prefijos offline + reverse DNS (`geoip.rs` + `oui.rs`)
+- [x] Enriquecimiento GeoIP 100% offline (`maxminddb` + base embebida IPv4/IPv6 + worker rDNS acotado)
 - [x] Motor real de 1 Hz + alertas en tiempo real (`engine.rs` + `lib.rs`) emitiendo `netpulse://snapshot` y `netpulse://alert`
-- [ ] Verificar CI verde en `windows-latest` y `ubuntu-22.04` y publicar Release `v0.2.0`
+- [x] Verificar CI verde en `windows-latest` y `ubuntu-22.04` y publicar Releases (`v0.2.0` → `v0.4.0`)
 
-## Fase 3 — Pulido Conjunto & v0.4.0 (Gemini + Claude)
-- [ ] **Historial de aplicaciones y hosts bloqueados en Firewall** (registro persistente con fecha/hora, acción y desbloqueo rápido desde la UI)
-- [ ] **Lectura en vivo de reglas bloqueadas existentes en el sistema** (enumerar reglas de Windows Firewall / `iptables` / `nftables` ya activas en el equipo y sincronizarlas al arrancar NetPulse)
+## Fase 3 — Pulido Conjunto, Escudo Web & Roadmap (v0.4.0 → v0.5.0)
+- [x] **Historial de aplicaciones y hosts bloqueados en Firewall** (registro persistente `firewall_history.json` con fecha/hora, acción, IDs monotónicos y desbloqueo rápido desde la UI)
+- [x] **Lectura en vivo de reglas bloqueadas existentes en el sistema** *(parcial: Windows Firewall vía COM `HNetCfg.FwPolicy2` + Linux `iptables-save`/`ip6tables-save` + sincronización de IPs bloqueadas `NetPulse_*` al arrancar; pendiente lectura de `nftables` puro)*
+- [x] **NetPulse Shield — Bloqueador DNS Local 100% offline** (sinkhole dual-stack `127.0.0.1:53` + `[::1]:53`, contador exacto en vivo, listas offline ampliadas + `.txt` locales, monitor DNS en vivo con bloqueo en 1 clic, canary anti-DoH, soporte `resolvectl` y restauración segura)
+- [x] **System Tray nativo** (Windows & Linux con detección segura de bandeja y opt-in `minimizeToTray: false` por defecto)
+- [x] Empaquetado e instaladores automáticos Windows (`.exe` NSIS, `.msi`) y Linux (`.AppImage`, `.deb`, `.rpm`) vía GitHub Actions
+- [ ] Alertas avanzadas adicionales (detección de cambio de DNS externo y primera salida a internet persistente entre sesiones; nuevas apps y nuevos dispositivos LAN ya activos)
+- [ ] Colector UDP nativo en Windows (`GetExtendedUdpTable`) y lectura de `nftables` en Linux
 - [ ] Persistencia histórica de tráfico en SQLite (`24h / 7d / 30d` para el gráfico GlassWire)
 - [ ] Firma automática de instaladores Windows con SignPath Foundation al recibir aprobación
 - [ ] Iconos reales de ejecutables de Windows (`.exe` → PNG base64 cacheado)
@@ -46,4 +51,6 @@
 ---
 
 ## Handoff Notes
-- **2027-01-01 (Gemini):** Creando estructura base, contrato compartido, stubs de Rust y el Frontend completo del Network Map interactivo.
+- **2027-01-01 (Gemini):** Fundación, contrato IPC, colectores nativos Windows/Linux, GeoIP 100% offline, Natural Earth 1:50m y endurecimiento de seguridad (`v0.1.0` → `v0.3.1`).
+- **2027-01-02 (Gemini):** Publicada `v0.4.0` (System Tray, Firewall History & OS Rules, NetPulse Shield DNS Sinkhole, fix GeoIP Puerto Rico).
+- **2027-01-02 (Gemini — v0.4.1):** Resueltos los 17 issues abiertos por `frifrajr` (`#1`–`#17`), ampliada la lista offline con endpoints específicos (incluyendo `acscdn.com`, `histats.com`, `cloudflareinsights.com`), añadido cargador local `.txt`, monitor DNS en vivo con bloqueo en 1 clic y canary anti-DoH.

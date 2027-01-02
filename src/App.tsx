@@ -38,7 +38,7 @@ export const App: React.FC = () => {
   const [shieldStatus, setShieldStatus] = useState<ShieldStatus | null>(null);
   const [togglingShield, setTogglingShield] = useState<boolean>(false);
   const [reloadingLists, setReloadingLists] = useState<boolean>(false);
-  const [minimizeToTray, setMinimizeToTray] = useState<boolean>(true);
+  const [minimizeToTray, setMinimizeToTray] = useState<boolean>(false);
   const [trayAvailable, setTrayAvailable] = useState<boolean>(true);
 
   const [viewMode, setViewMode] = useState<ViewMode>("topology");
@@ -165,6 +165,25 @@ export const App: React.FC = () => {
     if (res) {
       setFirewallHistory([]);
       showToast(res.message);
+    }
+  };
+
+  const handleQuickUnblockHistoryEntry = async (entry: FirewallHistoryEntry) => {
+    if (entry.targetType === "ip") {
+      await handleToggleHostBlock(entry.target, false);
+      return;
+    }
+    const matchingApp = snapshot?.apps.find(
+      (a) =>
+        a.exePath.toLowerCase() === entry.target.toLowerCase() ||
+        a.name.toLowerCase() === entry.displayName.toLowerCase()
+    );
+    if (matchingApp) {
+      await handleToggleAppPolicy(matchingApp.id, matchingApp.exePath, "allow");
+    } else {
+      showToast(
+        "La app no tiene sockets activos en este momento; revisa 'Bloqueadas del Equipo' para quitar su regla NetPulse."
+      );
     }
   };
 
@@ -332,6 +351,7 @@ export const App: React.FC = () => {
                   loadingOsRules={loadingOsRules}
                   onRefreshOsRules={() => void refreshOsRules()}
                   onRemoveOsNetpulseRule={(name) => void handleRemoveOsNetpulseRule(name)}
+                  onQuickUnblockHistoryEntry={(entry) => void handleQuickUnblockHistoryEntry(entry)}
                   onClearFirewallHistory={() => void handleClearFirewallHistory()}
                 />
               )}
