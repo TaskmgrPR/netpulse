@@ -650,7 +650,7 @@ impl ShieldManager {
         // Step 5: Launch async DNS Sinkhole UDP loop(s) + 5s debounced persistence flusher
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let upstream_dns = backup.upstream_dns.clone();
-        let upstream_ip: Ipv4Addr = match upstream_dns.parse() {
+        let upstream_ip: Ipv4Addr = match upstream_dns.parse::<Ipv4Addr>() {
             Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
             _ => {
                 // Should never happen because detect_os_dns_backup validates upstream
