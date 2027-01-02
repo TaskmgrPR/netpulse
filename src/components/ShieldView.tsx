@@ -15,6 +15,7 @@ import {
   ShieldOff,
   Trash2,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import { ShieldCategories, ShieldStatus } from "../types/telemetry";
 import { formatClockTime } from "../utils/format";
 
@@ -33,36 +34,46 @@ interface ShieldViewProps {
 
 const CATEGORY_META: Array<{
   key: keyof ShieldCategories;
-  label: string;
-  desc: string;
+  labelEs: string;
+  labelEn: string;
+  descEs: string;
+  descEn: string;
   tone: string;
   countKey: keyof ShieldStatus["categoryCounts"];
 }> = [
   {
     key: "malwarePhishing",
-    label: "Malware, Criptomineros & Phishing",
-    desc: "Bloquea mineros web, instaladores PUP/adware y dominios de suplantación.",
+    labelEs: "Malware, Criptomineros & Phishing",
+    labelEn: "Malware, Cryptominers & Phishing",
+    descEs: "Bloquea mineros web, instaladores PUP/adware y dominios de suplantación.",
+    descEn: "Blocks web miners, PUP/adware installers, and phishing domains.",
     tone: "text-rose-300",
     countKey: "malwarePhishing",
   },
   {
     key: "scamsSuspicious",
-    label: "Páginas Raras, Pop-Unders & IP Loggers",
-    desc: "Bloquea acscdn/exosrv/popads, IP loggers (Grabify/IPLogger), malvertising y sitios falsos.",
+    labelEs: "Páginas Raras, Pop-Unders & IP Loggers",
+    labelEn: "Shady Sites, Pop-Unders & IP Loggers",
+    descEs: "Bloquea acscdn/exosrv/popads, IP loggers (Grabify/IPLogger), malvertising y sitios falsos.",
+    descEn: "Blocks pop-unders, IP loggers (Grabify/IPLogger), malvertising, and scam domains.",
     tone: "text-amber-300",
     countKey: "scamsSuspicious",
   },
   {
     key: "trackers",
-    label: "Trackers, Analítica & Telemetría",
-    desc: "Corta histats, cloudflareinsights, google-analytics, doubleclick, píxeles y telemetría.",
+    labelEs: "Trackers, Analítica & Telemetría",
+    labelEn: "Trackers, Analytics & Telemetry",
+    descEs: "Corta histats, cloudflareinsights, google-analytics, doubleclick, píxeles y telemetría.",
+    descEn: "Cuts analytics beacons, ad exchanges, social pixels, and telemetry endpoints.",
     tone: "text-cyan-300",
     countKey: "trackers",
   },
   {
     key: "adult",
-    label: "Sitios para Adultos (Opcional)",
-    desc: "Filtro opcional de dominios para adultos (desactivado por defecto).",
+    labelEs: "Sitios para Adultos (Opcional)",
+    labelEn: "Adult / NSFW Filter (Optional)",
+    descEs: "Bloquea +150 portales adultos integrados + cualquier lista NSFW en blocklists/.",
+    descEn: "Blocks 150+ built-in adult portals plus any local NSFW list placed in blocklists/.",
     tone: "text-purple-300",
     countKey: "adult",
   },
@@ -115,6 +126,8 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
   onResetStats,
   onTestBlock,
 }) => {
+  const { lang } = useI18n();
+  const isEn = lang === "en";
   const [newDomain, setNewDomain] = useState("");
   const [submittingDomain, setSubmittingDomain] = useState(false);
   const [feedFilter, setFeedFilter] = useState<"all" | "blocked" | "allowed">("all");
@@ -122,7 +135,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
   if (!status) {
     return (
       <div className="h-full flex items-center justify-center text-slate-400 text-sm">
-        Cargando NetPulse Shield...
+        {isEn ? "Loading LumenVein Shield..." : "Cargando LumenVein Shield..."}
       </div>
     );
   }
@@ -193,7 +206,9 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-lg font-semibold text-white">
-                  NetPulse Shield — Bloqueador DNS Local
+                  {isEn
+                    ? "LumenVein Shield — Local DNS Blocker"
+                    : "LumenVein Shield — Bloqueador DNS Local"}
                 </h2>
                 <span
                   className={`text-[10px] font-mono-num font-semibold px-2 py-0.5 rounded-full border ${
@@ -204,24 +219,36 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                 >
                   {status.enabled
                     ? status.ipv6Protected
-                      ? "ACTIVO · IPv4 + IPv6"
-                      : "ACTIVO · 127.0.0.1:53"
-                    : "INACTIVO"}
+                      ? isEn
+                        ? "ACTIVE · IPv4 + IPv6"
+                        : "ACTIVO · IPv4 + IPv6"
+                      : isEn
+                        ? "ACTIVE · 127.0.0.1:53"
+                        : "ACTIVO · 127.0.0.1:53"
+                    : isEn
+                      ? "INACTIVE"
+                      : "INACTIVO"}
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1 max-w-2xl">
-                Filtra páginas raras, pop-unders, IP loggers y trackers 100% offline con sinkhole
-                DNS local + canary anti-DoH. Observa consultas DNS en vivo y bloquea cualquier
-                dominio en 1 clic.
+                {isEn
+                  ? "Filters shady sites, pop-unders, IP loggers, trackers, and optional adult domains 100% offline with a local DNS sinkhole + anti-DoH canary."
+                  : "Filtra páginas raras, pop-unders, IP loggers, trackers y sitios para adultos 100% offline con sinkhole DNS local + canary anti-DoH."}
               </p>
               <div className="flex flex-wrap items-center gap-3 mt-2 text-[11px] font-mono-num text-slate-400">
                 <span className="inline-flex items-center gap-1 text-emerald-300">
                   <Lock className="w-3 h-3" /> 100% Offline
                 </span>
                 <span>·</span>
-                <span>{totalLoadedDomains.toLocaleString()} dominios activos</span>
+                <span>
+                  {totalLoadedDomains.toLocaleString()}{" "}
+                  {isEn ? "active domains" : "dominios activos"}
+                </span>
                 <span>·</span>
-                <span>{status.totalQueriesSeen.toLocaleString()} consultas vistas</span>
+                <span>
+                  {status.totalQueriesSeen.toLocaleString()}{" "}
+                  {isEn ? "queries seen" : "consultas vistas"}
+                </span>
                 <span>·</span>
                 <span>Upstream: {status.upstreamDns}</span>
               </div>
@@ -232,11 +259,15 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
             <button
               onClick={onTestBlock}
               disabled={!status.enabled}
-              title="Envía una consulta DNS de prueba para verificar el bloqueo +1"
+              title={
+                isEn
+                  ? "Send a test DNS query to verify +1 blocking"
+                  : "Envía una consulta DNS de prueba para verificar el bloqueo +1"
+              }
               className="px-3 py-2 rounded-xl text-xs font-medium bg-slate-900/90 border border-slate-700/80 hover:border-cyan-400/40 text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <FlaskConical className="w-3.5 h-3.5 text-cyan-300" />
-              Probar (+1)
+              {isEn ? "Test (+1)" : "Probar (+1)"}
             </button>
             <button
               onClick={() => onToggleEnabled(!status.enabled)}
@@ -249,10 +280,16 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
             >
               <Shield className="w-4 h-4" />
               {toggling
-                ? "Aplicando..."
+                ? isEn
+                  ? "Applying..."
+                  : "Aplicando..."
                 : status.enabled
-                  ? "Desactivar Escudo"
-                  : "Activar Escudo"}
+                  ? isEn
+                    ? "Disable Shield"
+                    : "Desactivar Escudo"
+                  : isEn
+                    ? "Enable Shield"
+                    : "Activar Escudo"}
             </button>
           </div>
         </div>
@@ -276,7 +313,9 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
         {/* Live Counter KPI Row */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <div className="col-span-2 lg:col-span-1 p-4 rounded-2xl bg-gradient-to-br from-rose-500/18 via-slate-900/90 to-slate-900/90 border border-rose-400/35">
-            <div className="text-[11px] text-rose-200/80 font-medium">Total Bloqueados</div>
+            <div className="text-[11px] text-rose-200/80 font-medium">
+              {isEn ? "Total Blocked" : "Total Bloqueados"}
+            </div>
             <div className="text-3xl font-bold font-mono-num text-white mt-1">
               {status.totalBlocked.toLocaleString()}
             </div>
@@ -285,7 +324,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
               className="mt-2 inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200 cursor-pointer"
             >
               <RotateCcw className="w-3 h-3" />
-              Reiniciar
+              {isEn ? "Reset" : "Reiniciar"}
             </button>
           </div>
 
@@ -295,17 +334,17 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
             tone="text-rose-300"
           />
           <CounterCard
-            label="Páginas Raras / Estafas"
+            label={isEn ? "Shady / Scams" : "Páginas Raras / Estafas"}
             value={status.categoryCounts.scamsSuspicious}
             tone="text-amber-300"
           />
           <CounterCard
-            label="Trackers / Analítica"
+            label={isEn ? "Trackers / Analytics" : "Trackers / Analítica"}
             value={status.categoryCounts.trackers}
             tone="text-cyan-300"
           />
           <CounterCard
-            label="Personalizados / .txt"
+            label={isEn ? "Custom / .txt / Adult" : "Personalizados / .txt / Adulto"}
             value={
               status.categoryCounts.custom +
               status.categoryCounts.imported +
@@ -319,8 +358,12 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="p-4 rounded-2xl glass-card space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">Categorías de Protección</h3>
-              <span className="text-[10px] text-slate-400">Efecto inmediato + flush DNS</span>
+              <h3 className="text-sm font-semibold text-white">
+                {isEn ? "Protection Categories" : "Categorías de Protección"}
+              </h3>
+              <span className="text-[10px] text-slate-400">
+                {isEn ? "Instant effect + DNS flush" : "Efecto inmediato + flush DNS"}
+              </span>
             </div>
 
             <div className="space-y-2">
@@ -334,12 +377,16 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className={`text-xs font-semibold ${item.tone}`}>{item.label}</span>
+                        <span className={`text-xs font-semibold ${item.tone}`}>
+                          {isEn ? item.labelEn : item.labelEs}
+                        </span>
                         <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                          {hits} bloq.
+                          {hits} {isEn ? "hits" : "bloq."}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-400 mt-0.5">{item.desc}</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        {isEn ? item.descEn : item.descEs}
+                      </p>
                     </div>
                     <button
                       onClick={() =>
@@ -351,7 +398,7 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
                       className={`shrink-0 w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer ${
                         on ? "bg-emerald-500/80" : "bg-slate-700"
                       }`}
-                      aria-label={item.label}
+                      aria-label={isEn ? item.labelEn : item.labelEs}
                     >
                       <span
                         className={`block w-5 h-5 rounded-full bg-white transition-transform ${

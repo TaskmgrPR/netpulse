@@ -1,12 +1,12 @@
 [package]
-name = "netpulse"
-version = "0.6.0"
-description = "Cross-platform (Windows & Linux) Desktop Network Map inspired by GlassWire & Portmaster"
-authors = ["HackmanPR"]
+name = "lumenvein"
+version = "0.7.0"
+description = "LumenVein — Private Real-Time Desktop Network Map (Windows & Linux)"
+authors = ["TaskmgrPR"]
 edition = "2021"
 
 [lib]
-name = "netpulse_lib"
+name = "lumenvein_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

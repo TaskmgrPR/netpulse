@@ -16,6 +16,7 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import {
   FirewallHistoryEntry,
   FirewallPolicy,
@@ -55,6 +56,8 @@ export const AppsView: React.FC<AppsViewProps> = ({
   onQuickUnblockHistoryEntry,
   onClearFirewallHistory,
 }) => {
+  const { lang } = useI18n();
+  const isEn = lang === "en";
   const [subTab, setSubTab] = useState<FirewallSubTab>("active");
   const [ruleSourceFilter, setRuleSourceFilter] = useState<"all" | "netpulse" | "system">("all");
 
@@ -102,9 +105,13 @@ export const AppsView: React.FC<AppsViewProps> = ({
       <div className="max-w-5xl mx-auto space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-semibold text-white">Apps & Control de Firewall</h2>
+            <h2 className="text-lg font-semibold text-white">
+              {isEn ? "Apps & Firewall Control" : "Apps & Control de Firewall"}
+            </h2>
             <p className="text-xs text-slate-400">
-              Controla apps activas, inspecciona las reglas bloqueadas del equipo y consulta el historial.
+              {isEn
+                ? "Manage active apps, inspect live OS firewall block rules, and review history."
+                : "Controla apps activas, inspecciona las reglas bloqueadas del equipo y consulta el historial."}
             </p>
           </div>
 
@@ -117,7 +124,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
                   : "text-slate-400 hover:text-slate-200 border border-transparent"
               }`}
             >
-              Apps Activas ({apps.length})
+              {isEn ? `Active Apps (${apps.length})` : `Apps Activas (${apps.length})`}
             </button>
             <button
               onClick={() => handleTabSwitch("os_rules")}
@@ -128,7 +135,9 @@ export const AppsView: React.FC<AppsViewProps> = ({
               }`}
             >
               <Lock className="w-3 h-3" />
-              Bloqueadas del Equipo ({osRules?.rules.length ?? "…"})
+              {isEn
+                ? `OS Blocked Rules (${osRules?.rules.length ?? "…"})`
+                : `Bloqueadas del Equipo (${osRules?.rules.length ?? "…"})`}
             </button>
             <button
               onClick={() => handleTabSwitch("history")}
@@ -139,7 +148,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
               }`}
             >
               <History className="w-3 h-3" />
-              Historial ({firewallHistory.length})
+              {isEn ? `History (${firewallHistory.length})` : `Historial (${firewallHistory.length})`}
             </button>
           </div>
         </div>
@@ -427,6 +436,8 @@ export const LanView: React.FC<LanViewProps> = ({
   onScanLan,
   onSelect,
 }) => {
+  const { lang } = useI18n();
+  const isEn = lang === "en";
   if (!snapshot) return null;
   const q = searchQuery.trim().toLowerCase();
   const devices = snapshot.lanDevices.filter(
@@ -449,9 +460,13 @@ export const LanView: React.FC<LanViewProps> = ({
       <div className="max-w-5xl mx-auto space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-lg font-semibold text-white">LAN Things — Red Local</h2>
+            <h2 className="text-lg font-semibold text-white">
+              {isEn ? "LAN Things — Local Network" : "LAN Things — Red Local"}
+            </h2>
             <p className="text-xs text-slate-400">
-              Equipos descubiertos en tu subred ({snapshot.localHost.gatewayIp}/24).
+              {isEn
+                ? `Devices discovered on your subnet (${snapshot.localHost.gatewayIp}/24).`
+                : `Equipos descubiertos en tu subred (${snapshot.localHost.gatewayIp}/24).`}
             </p>
           </div>
           <button
@@ -460,7 +475,13 @@ export const LanView: React.FC<LanViewProps> = ({
             className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/35 text-indigo-200 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
-            {scanning ? "Escaneando..." : "Escanear LAN"}
+            {scanning
+              ? isEn
+                ? "Scanning..."
+                : "Escaneando..."
+              : isEn
+                ? "Scan LAN"
+                : "Escanear LAN"}
           </button>
         </div>
 
@@ -511,13 +532,20 @@ interface AlertsViewProps {
   onSelectAlert: (alert: NetworkAlert) => void;
 }
 
-export const AlertsView: React.FC<AlertsViewProps> = ({ alerts, onSelectAlert }) => (
+export const AlertsView: React.FC<AlertsViewProps> = ({ alerts, onSelectAlert }) => {
+  const { lang } = useI18n();
+  const isEn = lang === "en";
+  return (
   <div className="h-full overflow-y-auto p-6">
     <div className="max-w-4xl mx-auto space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-white">Alertas de Red</h2>
+        <h2 className="text-lg font-semibold text-white">
+          {isEn ? "Network Alerts" : "Alertas de Red"}
+        </h2>
         <p className="text-xs text-slate-400">
-          Eventos detectados en tiempo real: nuevas apps, dispositivos LAN y picos anómalos.
+          {isEn
+            ? "Real-time detected events: new apps, LAN devices, and traffic spikes."
+            : "Eventos detectados en tiempo real: nuevas apps, dispositivos LAN y picos anómalos."}
         </p>
       </div>
 
@@ -560,4 +588,5 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ alerts, onSelectAlert })
       </div>
     </div>
   </div>
-);
+  );
+};

@@ -129,19 +129,19 @@ pub fn run() {
         })
         .setup(move |app| {
             // Configure native System Tray icon & quick menu (Windows & Linux)
-            let item_show = MenuItemBuilder::with_id("tray_show", "Abrir NetPulse").build(app)?;
+            let item_show = MenuItemBuilder::with_id("tray_show", "Abrir LumenVein / Open LumenVein").build(app)?;
             let item_pause =
-                MenuItemBuilder::with_id("tray_pause", "Pausar / Reanudar vista en vivo")
+                MenuItemBuilder::with_id("tray_pause", "Pausar / Reanudar — Pause / Resume")
                     .build(app)?;
             let item_quit =
-                MenuItemBuilder::with_id("tray_quit", "Salir de NetPulse").build(app)?;
+                MenuItemBuilder::with_id("tray_quit", "Salir / Quit LumenVein").build(app)?;
             let tray_menu = MenuBuilder::new(app)
                 .items(&[&item_show, &item_pause, &item_quit])
                 .build()?;
 
             let shield_for_menu = state_for_setup.shield.clone();
-            let mut tray_builder = TrayIconBuilder::with_id("netpulse-tray")
-                .tooltip("NetPulse — Live Network Map")
+            let mut tray_builder = TrayIconBuilder::with_id("lumenvein-tray")
+                .tooltip("LumenVein — Private Real-Time Network Map")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app_handle, event| match event.id().as_ref() {

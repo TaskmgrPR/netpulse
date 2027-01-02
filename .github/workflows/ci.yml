@@ -1,4 +1,4 @@
-name: NetPulse CI (Windows & Linux)
+name: LumenVein CI (Windows & Linux)
 
 on:
   push:

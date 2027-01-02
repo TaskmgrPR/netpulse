@@ -1,6 +1,6 @@
-# NetPulse — Cross-Platform Desktop Network Map (GlassWire × Portmaster)
+# LumenVein — Private Real-Time Desktop Network Map (GlassWire × Portmaster)
 
-**NetPulse** es una aplicación de escritorio nativa y **100% offline** para **Windows y Linux**, construida con **Tauri v2 (Rust + React 19 / TypeScript)**, enfocada en ofrecer un **Network Map interactivo en tiempo real**, **World GeoIP offline**, **Firewall nativo** y **Escudo DNS local** con la estética limpia, oscura y de alto contraste inspirada en **GlassWire** y **Portmaster**.
+**LumenVein** *(anteriormente NetPulse)* es una aplicación de escritorio nativa y **100% offline** para **Windows y Linux**, construida con **Tauri v2 (Rust + React 19 / TypeScript)**, enfocada en ofrecer un **Network Map interactivo en tiempo real**, **World GeoIP offline**, **Firewall nativo** y **Escudo DNS local** con estética Obsidian Hex Carbon.
 
 ---
 

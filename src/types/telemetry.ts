@@ -262,7 +262,14 @@ export interface AppSettings {
   trayAvailable: boolean;
 }
 
-export type ViewMode = "topology" | "world" | "apps" | "shield" | "lan" | "alerts";
+export type ViewMode =
+  | "topology"
+  | "world"
+  | "apps"
+  | "shield"
+  | "lan"
+  | "alerts"
+  | "settings";
 export type MapFilter = "all" | "active" | "remote" | "lan" | "blocked";
 
 export type SelectedEntity =

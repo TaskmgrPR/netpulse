@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use crate::collectors::shield::validate_domain;
 use crate::collectors::storage;
 
-const MAX_IMPORTED_DOMAINS: usize = 250_000;
-const MAX_SINGLE_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MB cap per local file
+const MAX_IMPORTED_DOMAINS: usize = 900_000;
+const MAX_SINGLE_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MB cap per local file
 
 pub const MALWARE_PHISHING_DOMAINS: &[&str] = &[
     "malware-test.netpulse.local",
@@ -541,41 +541,173 @@ pub const TRACKER_DOMAINS: &[&str] = &[
 
 pub const ADULT_DOMAINS: &[&str] = &[
     "adult-test.netpulse.local",
+    "adult-test.lumenvein.local",
+    // Major global tube & adult platforms
     "pornhub.com",
+    "pornhubpremium.com",
+    "phncdn.com",
     "xvideos.com",
+    "xvideos2.com",
+    "xvideos3.com",
+    "xvideos.es",
+    "xv-ru.com",
     "xnxx.com",
+    "xnxx.tv",
+    "xnxx.es",
+    "xnxx2.com",
+    "xnxx3.com",
     "xhamster.com",
+    "xhamster2.com",
+    "xhamster3.com",
+    "xhamsterlive.com",
+    "xhcdn.com",
     "redtube.com",
     "youporn.com",
+    "ypncdn.com",
     "tube8.com",
     "spankbang.com",
+    "spankwire.com",
     "eporner.com",
-    "brazzers.com",
-    "chaturbate.com",
-    "stripchat.com",
-    "bongacams.com",
-    "livejasmin.com",
-    "cam4.com",
-    "onlyfans.com",
-    "rule34.xxx",
-    "nhentai.net",
-    "hanime.tv",
-    "xnxx.tv",
-    "xvideos2.com",
+    "txxx.com",
+    "hclips.com",
+    "upornia.com",
+    "vjav.com",
     "tnaflix.com",
+    "empflix.com",
     "beeg.com",
     "motherless.com",
     "heavy-r.com",
     "efukt.com",
-    "camsoda.com",
-    "myfreecams.com",
-    "flirt4free.com",
-    "adultfriendfinder.com",
+    "daftsex.com",
+    "hqporner.com",
+    "sxyprn.com",
+    "ixxx.com",
+    "porn.com",
+    "porntrex.com",
+    "pornone.com",
+    "porntube.com",
+    "porn300.com",
+    "pornhat.com",
+    "porndoe.com",
+    "pornmd.com",
+    "pornktube.com",
+    "gotporn.com",
+    "drtuber.com",
+    "sunporno.com",
+    "nuvid.com",
+    "fapello.com",
+    "coomer.su",
+    "coomer.party",
+    "kemono.su",
+    "erome.com",
+    "redgifs.com",
+    "scrolller.com",
+    "bunkr.sk",
+    "bunkr.si",
+    "bunkr.cr",
+    "simpcity.su",
+    "thothub.to",
+    "thothub.ch",
+    "thisvid.com",
+    "vporn.com",
+    "fuq.com",
+    "tubegalore.com",
+    "alohatube.com",
+    "xbabe.com",
+    "xxxbunker.com",
+    "4tube.com",
+    "fux.com",
+    "keezmovies.com",
+    "extremetube.com",
+    "slutload.com",
+    "youjizz.com",
+    "jizzbunker.com",
+    "pornhd.com",
+    "hdpornvideo.xxx",
+    "anysex.com",
+    "anyporn.com",
+    "sexvid.xxx",
+    "sextube.com",
+    "sex.com",
+    "xxx.com",
+    "serviporno.com",
+    "petardas.com",
+    "torbe.com",
+    "culonas.com",
+    "vercomicsporno.com",
+    "chochox.com",
+    // Studios & subscription sites
+    "brazzers.com",
     "bangbros.com",
     "realitykings.com",
     "naughtyamerica.com",
     "mofos.com",
     "fakehub.com",
+    "blacked.com",
+    "tushy.com",
+    "vixen.com",
+    "deeper.com",
+    "evilangel.com",
+    "kink.com",
+    "teamskeet.com",
+    "digitalplayground.com",
+    "twistys.com",
+    "babes.com",
+    "playboyplus.com",
+    "penthouse.com",
+    "hustler.com",
+    "onlyfans.com",
+    "fansly.com",
+    "manyvids.com",
+    "clips4sale.com",
+    "loyalfans.com",
+    "justfor.fans",
+    // Live cam networks
+    "chaturbate.com",
+    "stripchat.com",
+    "bongacams.com",
+    "livejasmin.com",
+    "cam4.com",
+    "camsoda.com",
+    "myfreecams.com",
+    "flirt4free.com",
+    "imlive.com",
+    "streamate.com",
+    "jerkmate.com",
+    "camwhores.tv",
+    "recu.me",
+    "stripcash.com",
+    // Hentai, NSFW comics & dating
+    "rule34.xxx",
+    "rule34.paheal.net",
+    "rule34video.com",
+    "nhentai.net",
+    "hanime.tv",
+    "hentaihaven.xxx",
+    "hentaifoundry.com",
+    "e-hentai.org",
+    "exhentai.org",
+    "hitomi.la",
+    "gelbooru.com",
+    "danbooru.donmai.us",
+    "sankakucomplex.com",
+    "e621.net",
+    "luscious.net",
+    "tsumino.com",
+    "multporn.net",
+    "hentaigasm.com",
+    "adultfriendfinder.com",
+    "fetlife.com",
+    "ashleymadison.com",
+    "chaturbate.eu",
+    // Adult ad networks
+    "exoclick.com",
+    "trafficjunky.net",
+    "trafficjunky.com",
+    "juicyads.com",
+    "ero-advertising.com",
+    "plugrush.com",
+    "trafficfactory.biz",
 ];
 
 pub fn blocklists_dir() -> Option<PathBuf> {
@@ -614,14 +746,36 @@ pub fn load_local_blocklists() -> (HashSet<String>, u32) {
         };
         file_count += 1;
         let reader = BufReader::new(file);
+        let mut checked_header = false;
+        let mut looks_like_html = false;
 
         for line in reader.lines().map_while(Result::ok) {
             if domains.len() >= MAX_IMPORTED_DOMAINS {
                 break;
             }
+            if !checked_header {
+                let trimmed_hdr = line.trim().trim_start_matches('\u{FEFF}').to_ascii_lowercase();
+                if !trimmed_hdr.is_empty() {
+                    checked_header = true;
+                    if trimmed_hdr.starts_with("<!doctype html") || trimmed_hdr.starts_with("<html") {
+                        looks_like_html = true;
+                        break;
+                    }
+                }
+            }
             if let Some(dom) = parse_blocklist_line(&line) {
                 domains.insert(dom);
             }
+        }
+        if looks_like_html {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("blocklist");
+            crate::collectors::record_warning(format!(
+                "El archivo local '{}' parece una página HTML (no una lista de dominios) y fue omitido.",
+                fname
+            ));
         }
         if domains.len() >= MAX_IMPORTED_DOMAINS {
             break;

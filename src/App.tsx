@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { InspectorDrawer } from "./components/InspectorDrawer";
+import { LumenVeinSplash } from "./components/LumenVeinBrand";
 import { NetworkMapCanvas } from "./components/NetworkMapCanvas";
 import { AlertsView, AppsView, LanView } from "./components/SecondaryViews";
+import { SettingsView } from "./components/SettingsView";
 import { ShieldView } from "./components/ShieldView";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { TrafficSparkBar } from "./components/TrafficSparkBar";
 import { WorldGeoMap } from "./components/WorldGeoMap";
+import { useI18n } from "./i18n";
 import { TelemetryBridge } from "./services/telemetryBridge";
 import {
   EngineStatus,
@@ -23,8 +26,22 @@ import {
   ViewMode,
 } from "./types/telemetry";
 
+const SPLASH_PREF_KEY = "lumenvein.splashEnabled";
+
+function readInitialSplashEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(SPLASH_PREF_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
 export const App: React.FC = () => {
+  const { t } = useI18n();
   const bridgeRef = useRef<TelemetryBridge | null>(null);
+
+  const [splashEnabled, setSplashEnabled] = useState<boolean>(readInitialSplashEnabled);
+  const [showSplash, setShowSplash] = useState<boolean>(readInitialSplashEnabled);
 
   const [snapshot, setSnapshot] = useState<TelemetrySnapshot | null>(null);
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
@@ -181,9 +198,7 @@ export const App: React.FC = () => {
     if (matchingApp) {
       await handleToggleAppPolicy(matchingApp.id, matchingApp.exePath, "allow");
     } else {
-      showToast(
-        "La app no tiene sockets activos en este momento; revisa 'Bloqueadas del Equipo' para quitar su regla NetPulse."
-      );
+      showToast(t.toastNoActiveSockets);
     }
   };
 
@@ -222,7 +237,7 @@ export const App: React.FC = () => {
     const st = await bridgeRef.current?.resetShieldStats();
     if (st) {
       setShieldStatus(st);
-      showToast("Contadores del Escudo Web reiniciados a 0.");
+      showToast(t.toastShieldReset);
     }
   };
 
@@ -251,12 +266,20 @@ export const App: React.FC = () => {
     if (saved) {
       setMinimizeToTray(saved.minimizeToTray);
       setTrayAvailable(saved.trayAvailable);
-      showToast(
-        saved.minimizeToTray
-          ? "Bandeja activada: al cerrar (X) NetPulse seguirá monitoreando en segundo plano."
-          : "Bandeja desactivada: al cerrar (X) NetPulse se cerrará por completo."
-      );
+      showToast(saved.minimizeToTray ? t.toastTrayOn : t.toastTrayOff);
     }
+  };
+
+  const handleToggleSplashEnabled = () => {
+    setSplashEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SPLASH_PREF_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
   };
 
   const handleScanLan = async () => {
@@ -264,9 +287,7 @@ export const App: React.FC = () => {
     try {
       const res = await bridgeRef.current?.triggerLanScan();
       if (res) {
-        showToast(
-          `Escaneo LAN completado: ${res.discoveredCount} dispositivos (${res.durationMs} ms).`
-        );
+        showToast(t.toastLanDone(res.discoveredCount, res.durationMs));
       }
     } finally {
       window.setTimeout(() => setScanningLan(false), 350);
@@ -289,6 +310,8 @@ export const App: React.FC = () => {
 
   return (
     <div className="w-screen h-screen flex bg-[#070A10] text-slate-100 overflow-hidden">
+      <LumenVeinSplash visible={showSplash} onFinish={() => setShowSplash(false)} />
+
       <Sidebar
         viewMode={viewMode}
         onChangeView={setViewMode}
@@ -380,6 +403,18 @@ export const App: React.FC = () => {
               )}
               {viewMode === "alerts" && (
                 <AlertsView alerts={alerts} onSelectAlert={handleSelectAlert} />
+              )}
+              {viewMode === "settings" && (
+                <SettingsView
+                  engineStatus={engineStatus}
+                  minimizeToTray={minimizeToTray}
+                  trayAvailable={trayAvailable}
+                  onToggleMinimizeToTray={() => void handleToggleMinimizeToTray()}
+                  splashEnabled={splashEnabled}
+                  onToggleSplashEnabled={handleToggleSplashEnabled}
+                  onPreviewSplash={() => setShowSplash(true)}
+                  onNotify={showToast}
+                />
               )}
             </div>
 

@@ -1,9 +1,9 @@
 {
-  "name": "netpulse",
+  "name": "lumenvein",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
-  "description": "Personal Windows Desktop Network Map inspired by GlassWire & Portmaster",
+  "description": "LumenVein — Private Real-Time Desktop Network Map (Windows & Linux)",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",

@@ -1,93 +1,105 @@
-# NetPulse — Live Desktop Network Map (Windows & Linux)
+<p align="center">
+  <img src="./assets/lumenvein-hero-banner.png" alt="LumenVein — Private Real-Time Network Map" width="100%" />
+</p>
 
-**NetPulse** es una aplicación de escritorio ligera, **100% offline** y open-source para **Windows y Linux** construida con **Tauri v2 (Rust + React 19 + TypeScript)**, inspirada en el diseño visual de **GlassWire** y **Portmaster**.
+<h1 align="center">LumenVein — Private Real-Time Network Map</h1>
 
-> **Estado del proyecto (Beta `v0.6.x`):** NetPulse está en desarrollo activo y auditoría continua. Te recomendamos probarlo primero **sin privilegios elevados** para explorar el mapa de red y GeoIP en modo seguro, revisar el código fuente si lo deseas, e inspeccionar las reglas creadas bajo el prefijo `NetPulse_` cuando uses el Firewall.
+<p align="center">
+  <strong>Cross-platform (Windows &amp; Linux) · 100% Offline · Open Source · Built with Tauri v2 (Rust + React 19)</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/TaskmgrPR/lumenvein/releases"><img src="https://img.shields.io/github/v/release/TaskmgrPR/lumenvein?color=22d3ee&label=Release" alt="Latest Release" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Privacy-100%25%20Offline-0ea5e9.svg" alt="100% Offline" />
+  <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux-38bdf8.svg" alt="Windows and Linux" />
+</p>
+
+**LumenVein** *(formerly NetPulse)* is a lightweight, **100% offline**, open-source desktop network monitor and real-time topology map for **Windows and Linux** built with **Tauri v2 (Rust + React 19 + TypeScript)**, inspired by the visual craft of **GlassWire** and **Portmaster**.
+
+> **Beta Status (`v0.7.x`):** LumenVein is under active development and continuous security review. We recommend trying it first **without elevated privileges** to explore the network map and offline GeoIP safely, inspecting the source code, and reviewing firewall rules created under the `NetPulse_` / `LumenVein_` prefix when using Firewall controls.
 
 ---
 
-## Características
+## Key Features / Características
 
-- **Network Map Interactivo (Canvas 2D High-DPI a 60fps):** topología en vivo `Tu PC → Aplicaciones → Hosts Remotos (GeoIP) + Dispositivos LAN` con posiciones angulares persistentes (sin saltos por segundo), pan, zoom, arrastre de nodos, período de gracia de 3.8s y paquetes animados.
-- **Tráfico Exacto por Socket vía ETW Kernel (Windows elevado):** cuando se ejecuta como Administrador en Windows, NetPulse abre una sesión dedicada `EVENT_TRACE_SYSTEM_LOGGER_MODE` (`NetPulseEtwNet`) con `EVENT_TRACE_FLAG_NETWORK_TCPIP` para medir **`rxBps`/`txBps` reales por socket TCP/UDP/QUIC sin contaminación de I/O de disco** y resolver destinos remotos reales de UDP (QUIC, DNS, VoIP, juegos), con limpieza garantizada al salir.
-- **Mapa Mundial GeoIP (100% offline · Natural Earth 1:50m):** cartografía real embebida (`world-atlas` + `d3-geo`), arcos geodésicos, zoom hasta **1200%**, separación anti-solapamiento (*spiderfy*) y selector **📍 Ubicación Local** con modo clic-en-mapa. **Cero llamadas HTTP salientes** — nunca envía tus IPs a servidores externos.
-  - Base offline integrada de prefijos IPv4/IPv6 y rangos RIR.
-  - **Opcional (precisión por ciudad 100% offline):** coloca `GeoLite2-City.mmdb` (o `dbip-city-lite.mmdb`) y `GeoLite2-ASN.mmdb` en:
+- **Interactive 60fps Network Map (High-DPI Canvas 2D):** live topology `Your PC → Applications → Remote Hosts (GeoIP) + LAN Devices` with persistent angular positions (no per-second jumping), pan, zoom, node dragging, 3.8s grace period, and animated traffic packets.
+- **Exact Per-Socket Accounting via Windows ETW Kernel (`LIVE · ETW`):** when running as Administrator on Windows, LumenVein opens a dedicated `EVENT_TRACE_SYSTEM_LOGGER_MODE` (`NetPulseEtwNet`) session with `EVENT_TRACE_FLAG_NETWORK_TCPIP` to measure **real per-socket TCP/UDP/QUIC `rxBps`/`txBps` without disk I/O contamination** and capture real remote destinations for UDP traffic (QUIC, DNS, VoIP, games), with guaranteed cleanup on exit.
+- **100% Offline World GeoIP Map (Natural Earth 1:50m):** embedded vector cartography (`world-atlas` + `d3-geo`), geodesic arcs, up to **1200% zoom**, anti-overlap *spiderfy*, and manual **Local Pin** picker. **Zero outbound HTTP calls** — never sends your IPs to external services.
+  - Built-in offline IPv4/IPv6 prefix & RIR database.
+  - **Optional (city-level offline accuracy):** place `GeoLite2-City.mmdb` (or `dbip-city-lite.mmdb`) and `GeoLite2-ASN.mmdb` in:
     - **Windows:** `%APPDATA%\NetPulse\geoip\`
     - **Linux:** `~/.config/netpulse/geoip/`
-- **NetPulse Shield (Escudo Web DNS Local 100% offline):** servidor DNS Sinkhole dual-stack **UDP + TCP `:53`** (`127.0.0.1:53` + `[::1]:53`) en Rust con contador exacto en tiempo real, monitor DNS en vivo (Permitidas + Bloqueadas) con botón **Bloquear en 1 clic**, listas offline por categoría + soporte para listas locales `.txt`/`.hosts`/AdGuard en `blocklists/`, canary anti-DoH (`use-application-dns.net`), soporte `resolvectl` en Linux, detección de cambio de Wi-Fi/NIC y restauración automática a prueba de cierres inesperados.
-- **Apps, Firewall Nativo, Reglas del Equipo e Historial:**
-  - **Windows Firewall COM API nativa (`INetFwPolicy2` / `INetFwRule` / `IEnumVARIANT`):** crea, lista y elimina reglas directamente vía COM sin ejecutar `netsh.exe` ni `powershell.exe` (con rollback atómico, canonicalización de ejecutables y protección de binarios críticos del sistema).
-  - **Linux `nftables` nativo (`table inet netpulse` IPv4+IPv6):** bloqueo y lectura directa con `nft` (y fallback automático a `iptables`/`ip6tables` en sistemas heredados).
-  - Historial persistente de bloqueos/desbloqueos con acción rápida de desbloqueo.
-- **System Tray nativo (opt-in) e Instancia Única:** minimiza a la bandeja del sistema en Windows y escritorios Linux compatibles (verificado vía D-Bus `StatusNotifierWatcher`), con protección de instancia única.
-- **Gráfico de Tráfico en Vivo (estilo GlassWire) y Alertas:** línea de tiempo colapsable con pines de nuevas apps, dispositivos LAN y picos de tráfico.
+- **LumenVein Shield (100% Offline Local DNS Blocker):** dual-stack **UDP + TCP `:53`** DNS sinkhole (`127.0.0.1:53` + `[::1]:53`) in Rust with live exact hit counter, real-time DNS Query Feed (Allowed + Blocked) with 1-click blocking, built-in category filters (malware, pop-unders/IP loggers, trackers, 150+ adult portals), local `.txt`/`.hosts`/AdBlock `||domain^` loader (up to **900,000 domains** with HTML-file detection), anti-DoH canary (`use-application-dns.net`), Linux `resolvectl` support, Wi-Fi/NIC roaming watchdog, and crash-safe DNS restoration.
+- **Native OS Firewall, Live OS Rules & History:**
+  - **Windows Defender Firewall Native COM API (`INetFwPolicy2` / `INetFwRule` / `IEnumVARIANT`):** creates, lists, and deletes firewall rules directly over COM — **zero `netsh.exe` or `powershell.exe` subprocesses** — with executable path canonicalization, protected OS binary blocklist, and atomic outbound/inbound rollback.
+  - **Linux `nftables` Native (`table inet netpulse` IPv4+IPv6):** unified blocking and ruleset inspection via `nft` with automatic fallback to `iptables`/`ip6tables`.
+  - Persistent block/allow history (`firewall_history.json`) and live viewer for existing OS block rules.
+- **Bilingual UI (English / Español), 3D Splash Screen & System Tray:** instant EN/ES language toggle in **Settings**, optional 3D startup Hero Banner splash screen, opt-in native System Tray (D-Bus `StatusNotifierWatcher` verified on Linux), and single-instance lock.
 
 ---
 
-## Qué funciona sin privilegios vs con Admin / `sudo`
+## Standard vs Elevated Privileges / Privilegios
 
-| Capacidad | Sin privilegios (Modo Estándar / Parcial) | Con Administrador (Windows) / `sudo` (Linux) |
+| Capability | Standard Mode (`PARTIAL`) | Administrator (Windows) / `sudo` (Linux) |
 |---|---|---|
-| Network Map, World GeoIP 100% offline y gráfico de tráfico NIC | ✅ Completo | ✅ Completo |
-| Sockets TCP + UDP (IPv4/IPv6) de tus propias apps | ✅ Visible | ✅ Completo (incluye procesos del sistema/otros usuarios) |
-| Contabilidad exacta por socket **ETW Kernel** + destinos remotos UDP/QUIC (Windows) | ❌ Usa estimación NIC + I/O | ✅ **ETW Kernel activo** (cero ruido de disco) |
-| Descubrimiento LAN (ARP + OUI + escaneo `/24`) | ✅ Disponible | ✅ Disponible |
-| Leer reglas bloqueadas de Windows Defender Firewall (COM nativo) | ✅ Solo lectura | ✅ Lectura + eliminar reglas `NetPulse_*` |
-| Aplicar bloqueos en Firewall (Windows COM / Linux `nftables`) | ❌ Requiere elevación | ✅ Activo (Windows: App + IP · Linux: solo IP) |
-| **NetPulse Shield** (DNS Sinkhole `:53` + cambio DNS OS) | ❌ Requiere elevación *(muestra banner si quedó DNS pendiente)* | ✅ Activo |
+| Interactive Network Map, Offline World GeoIP & NIC Traffic Graph | ✅ Full | ✅ Full |
+| TCP + UDP (IPv4/IPv6) sockets of your own apps | ✅ Visible | ✅ Full (includes system/other users) |
+| Exact **ETW Kernel** per-socket accounting + real UDP/QUIC hosts (Windows) | ❌ Uses NIC + I/O estimate | ✅ **`LIVE · ETW` active** (zero disk noise) |
+| LAN Discovery (ARP + OUI + `/24` scan) | ✅ Available | ✅ Available |
+| Read Windows Defender Firewall block rules (Native COM) | ✅ Read-only | ✅ Read + remove LumenVein/NetPulse rules |
+| Apply OS Firewall rules (Windows COM / Linux `nftables`) | ❌ Requires elevation | ✅ Active (Windows: App + IP · Linux: IP only) |
+| **LumenVein Shield** (Local DNS Sinkhole `:53` + OS DNS switch) | ❌ Requires elevation *(shows recovery banner if pending)* | ✅ Active |
 
 ---
 
-## Transparencia Técnica y Limitaciones Conocidas
+## Technical Transparency / Transparencia Técnica
 
-Queremos que sepas exactamente cómo funciona NetPulse por debajo sin prometer magia:
-
-- **Atribución de ancho de banda por aplicación:**
-  - **Windows con Administrador (`LIVE · ETW`):** usa eventos reales del kernel (`EVENT_TRACE_FLAG_NETWORK_TCPIP` para `TcpIp` y `UdpIp`) para medir bytes enviados/recibidos **exactamente por socket**, sin contaminación de I/O de disco, y capturando destinos remotos reales para tráfico UDP/QUIC.
-  - **Windows sin Administrador y Linux:** los totales globales se leen directamente de la NIC (`GetIfTable2` / `/proc/net/dev`), mientras el reparto por aplicación usa una **estimación ponderada** por sockets activos e I/O del proceso (`GetProcessIoCounters` / `/proc/<pid>/io`). Contabilidad exacta por socket en Linux vía **eBPF** está planificada para una fase futura.
-- **Firewall nativo y límites en Linux:** Windows usa la API **COM nativa `INetFwPolicy2`/`INetFwRule`** (cero subprocesos `netsh.exe` o `powershell.exe`); Linux usa **`nftables`** (`table inet netpulse` para IPv4 + IPv6) con fallback a `iptables`/`ip6tables`, limitado honestamente a **bloqueo por IP** para evitar bloquear todo el UID del usuario.
-- **Chrome / Edge DoH:** navegadores con *DNS Seguro (DNS-over-HTTPS)* activado pueden saltarse `127.0.0.1:53`. El Monitor DNS en Vivo de *Escudo Web* te avisa si no recibe consultas del navegador para desactivarlo en `chrome://settings/security`.
+- **Bandwidth attribution:**
+  - **Elevated Windows (`LIVE · ETW`):** uses real Windows Kernel ETW events (`EVENT_TRACE_FLAG_NETWORK_TCPIP` for `TcpIp` & `UdpIp`) for exact per-socket bytes without disk I/O noise, plus real remote UDP/QUIC hosts.
+  - **Non-elevated Windows & Linux:** global totals come directly from OS NIC counters (`GetIfTable2` / `/proc/net/dev`), while per-app breakdown uses a weighted estimate based on active sockets and process I/O (`GetProcessIoCounters` / `/proc/<pid>/io`). Linux eBPF per-socket accounting is on the roadmap.
+- **Native Firewall & Linux scope:** Windows uses native COM (`INetFwPolicy2`/`INetFwRule`, zero CLI spawning); Linux uses `nftables` (`table inet netpulse`) with `iptables`/`ip6tables` fallback, scoped strictly to **remote IP blocking** so we never accidentally block your entire user UID.
+- **Browser DoH (DNS-over-HTTPS):** browsers with *Secure DNS* enabled may bypass `127.0.0.1:53`. The live DNS Monitor in *Web Shield* alerts you if browser traffic isn't hitting the local sinkhole so you can disable DoH in `chrome://settings/security`.
 
 ---
 
-## Desarrollo local y Tests
+## Local Development & Tests
 
-### Requisitos
+### Requirements
 - **Node.js 20+**
-- **Rust stable** (`winget install Rustlang.Rustup` en Windows, o `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` en Linux)
-- En **Linux (Ubuntu/Debian):**
+- **Rust stable** (`winget install Rustlang.Rustup` on Windows, or `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` on Linux)
+- **Linux (Ubuntu/Debian):**
   ```bash
   sudo apt-get update
   sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
   ```
 
-### Comandos principales
+### Commands
 ```bash
-# 1. Solo frontend (Modo Demo en http://localhost:1420/)
+# 1. Frontend preview (Demo simulator at http://localhost:1420/)
 npm install
 npm run dev
 
-# 2. App de escritorio nativa (Tauri v2)
+# 2. Native desktop app (Tauri v2)
 npm run tauri dev
 
-# 3. Build de producción frontend + suite de tests unitarios Rust
+# 3. Production frontend build + Rust unit test suite
 npm run build
 cd src-tauri && cargo test --lib
 ```
 
 ---
 
-## Arquitectura y Colaboración
-- [`SPEC.md`](./SPEC.md) — Diseño visual y arquitectura general
-- [`CONTRACT.md`](./CONTRACT.md) — Contrato compartido IPC (`netpulse://snapshot`, `netpulse://alert`, Tauri commands)
-- [`CLAUDE.md`](./CLAUDE.md) — Guía del backend nativo en Rust (Windows + Linux)
-- [`TASKS.md`](./TASKS.md) — Roadmap y estado actual
+## Architecture & Docs
+- [`SPEC.md`](./SPEC.md) — Visual design and architecture overview
+- [`CONTRACT.md`](./CONTRACT.md) — Shared IPC contract (`netpulse://snapshot`, `netpulse://alert`, Tauri commands)
+- [`CLAUDE.md`](./CLAUDE.md) — Native Rust backend guide (Windows + Linux)
+- [`TASKS.md`](./TASKS.md) — Roadmap & completed milestones
 
 ---
 
-## Privacidad, Firma Digital y Licencia
+## Privacy, Code Signing & License
 
-- **Privacidad 100% Offline:** NetPulse no recopila telemetría ni envía tus direcciones IP a servicios externos. Consulta [`CODE_SIGNING_POLICY.md`](./CODE_SIGNING_POLICY.md).
+- **100% Offline Privacy:** LumenVein collects zero telemetry and never sends your IP addresses to external servers. See [`CODE_SIGNING_POLICY.md`](./CODE_SIGNING_POLICY.md).
 - **Code Signing:** Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-- **Licencia:** Distribuido bajo licencia [`MIT`](./LICENSE).
+- **License:** Released under the [`MIT`](./LICENSE) license.

@@ -1,4 +1,4 @@
-name: Release NetPulse (Windows & Linux)
+name: Release LumenVein (Windows & Linux)
 
 on:
   push:
@@ -55,12 +55,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "NetPulse v__VERSION__"
+          releaseName: "LumenVein v__VERSION__"
           releaseBody: |
-            ## NetPulse Desktop Network Map (Windows & Linux)
+            ## LumenVein — Private Real-Time Desktop Network Map (Windows & Linux)
             Descarga el instalador para tu sistema operativo en los archivos adjuntos:
             - **Windows:** `.exe` (NSIS) o `.msi`
-            - **Linux:** `.AppImage` o `.deb`
+            - **Linux:** `.AppImage`, `.deb` o `.rpm`
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

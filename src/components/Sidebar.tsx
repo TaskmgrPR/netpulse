@@ -1,17 +1,19 @@
 import React from "react";
 import {
-  Activity,
   Bell,
   Globe2,
   Laptop,
   Minimize2,
   Network,
+  Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Wifi,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import { EngineStatus, ViewMode } from "../types/telemetry";
+import { LumenVeinEmblem, LumenVeinWordmark } from "./LumenVeinBrand";
 
 interface SidebarProps {
   viewMode: ViewMode;
@@ -42,6 +44,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   trayAvailable,
   onToggleMinimizeToTray,
 }) => {
+  const { t } = useI18n();
+
   const navItems: Array<{
     id: ViewMode;
     label: string;
@@ -51,38 +55,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }> = [
     {
       id: "topology",
-      label: "Network Map",
+      label: t.navTopology,
       icon: <Network className="w-5 h-5" />,
     },
     {
       id: "world",
-      label: "World GeoIP",
+      label: t.navWorld,
       icon: <Globe2 className="w-5 h-5" />,
     },
     {
       id: "apps",
-      label: "Apps & Firewall",
+      label: t.navApps,
       icon: <Shield className="w-5 h-5" />,
       badge: blockedCount > 0 ? blockedCount : appCount,
       badgeTone: blockedCount > 0 ? "rose" : "cyan",
     },
     {
       id: "shield",
-      label: "Escudo Web",
+      label: t.navShield,
       icon: <ShieldCheck className="w-5 h-5" />,
       badge: shieldBlockedCount > 0 ? shieldBlockedCount : undefined,
       badgeTone: shieldEnabled ? "emerald" : "amber",
     },
     {
       id: "lan",
-      label: "LAN Things",
+      label: t.navLan,
       icon: <Wifi className="w-5 h-5" />,
       badge: lanCount,
       badgeTone: "indigo",
     },
     {
       id: "alerts",
-      label: "Alertas",
+      label: t.navAlerts,
       icon: <Bell className="w-5 h-5" />,
       badge: alertCount,
       badgeTone: alertCount > 0 ? "amber" : undefined,
@@ -110,20 +114,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside className="w-[74px] lg:w-[224px] shrink-0 h-full glass-panel border-y-0 border-l-0 flex flex-col justify-between py-4 px-2.5 lg:px-3.5 select-none z-20">
       <div>
-        {/* Brand */}
-        <div className="flex items-center gap-3 px-1.5 mb-7">
-          <div className="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-400/25 via-sky-500/15 to-emerald-400/20 border border-cyan-400/30 flex items-center justify-center shadow-[0_0_24px_rgba(34,211,238,0.2)]">
-            <Activity className="w-5 h-5 text-cyan-300" />
-            <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_#10B981] animate-pulse-soft" />
+        {/* Brand: LumenVein 3D Emblem + Custom Geometric Wordmark */}
+        <div className="flex items-center gap-2.5 px-1 mb-7">
+          <div className="relative w-10 h-10 shrink-0 rounded-xl shadow-[0_0_22px_rgba(34,211,238,0.22)]">
+            <LumenVeinEmblem className="w-10 h-10" />
+            <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_#10B981] animate-pulse-soft" />
           </div>
-          <div className="hidden lg:block leading-tight">
-            <div className="text-sm font-semibold tracking-wide text-white flex items-center gap-1.5">
-              NetPulse
-              <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/60">
-                v0.6.0
+          <div className="hidden lg:block leading-tight min-w-0">
+            <div className="flex items-center gap-1.5">
+              <LumenVeinWordmark className="h-[15px] w-auto" />
+              <span className="text-[9px] font-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/60">
+                v0.7.0
               </span>
             </div>
-            <div className="text-[11px] text-slate-400">Live Network Map</div>
+            <div className="text-[10px] text-slate-400 mt-1 truncate">{t.tagline}</div>
           </div>
         </div>
 
@@ -181,17 +185,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
       </div>
 
-      {/* System Tray + Engine Status Footer */}
+      {/* System Tray + Settings + Engine Status Footer */}
       <div className="space-y-2">
         <button
           onClick={onToggleMinimizeToTray}
           disabled={!trayAvailable}
           title={
             !trayAvailable
-              ? "Este escritorio no soporta ícono de bandeja (AppIndicator); cerrar (X) saldrá normalmente"
+              ? t.trayTooltipUnavailable
               : minimizeToTray
-                ? "Al cerrar (X) se minimiza en la bandeja del sistema (clic para desactivar)"
-                : "Al cerrar (X) se cierra la app por completo (clic para minimizar a bandeja)"
+                ? t.trayTooltipOn
+                : t.trayTooltipOff
           }
           className={`w-full flex items-center justify-center lg:justify-between gap-2 px-2.5 py-2 rounded-xl border text-[11px] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
             trayAvailable && minimizeToTray
@@ -202,7 +206,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="flex items-center gap-2">
             <Minimize2 className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden lg:inline">
-              {trayAvailable ? "Minimizar en tray" : "Tray no disp."}
+              {trayAvailable ? t.minimizeToTray : t.trayUnavailable}
             </span>
           </span>
           <span
@@ -214,14 +218,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </span>
         </button>
 
+        {/* Settings button right below Minimize to Tray (language, about, GitHub, Buy Me a Coffee) */}
+        <button
+          onClick={() => onChangeView("settings")}
+          title={t.navSettings}
+          className={`w-full flex items-center justify-center lg:justify-between gap-2 px-2.5 py-2 rounded-xl border text-[11px] transition-colors cursor-pointer ${
+            viewMode === "settings"
+              ? "bg-cyan-500/14 border-cyan-400/35 text-cyan-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+              : "bg-slate-900/70 border-slate-800/80 text-slate-400 hover:text-slate-100 hover:border-slate-700"
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Settings
+              className={`w-3.5 h-3.5 shrink-0 ${
+                viewMode === "settings" ? "text-cyan-300" : ""
+              }`}
+            />
+            <span className="hidden lg:inline">{t.navSettings}</span>
+          </span>
+          <span className="hidden lg:inline-block text-[10px] font-mono text-slate-500">
+            ES/EN
+          </span>
+        </button>
+
         <div
           className="rounded-xl p-2.5 lg:p-3 bg-slate-900/70 border border-slate-800/80"
-          title={engineStatus?.message ?? "Estado del motor de telemetría"}
+          title={engineStatus?.message ?? t.engineLabel}
         >
           <div className="flex items-center justify-center lg:justify-between gap-2">
             <span className="hidden lg:flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-slate-400 font-medium">
               <Laptop className="w-3.5 h-3.5 text-slate-500" />
-              Engine
+              {t.engineLabel}
             </span>
             <span
               className={`inline-flex items-center gap-1.5 text-[10px] font-mono-num font-semibold px-2 py-0.5 rounded-full border ${modeColor}`}
@@ -253,7 +280,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
               <span className="truncate">
-                {engineStatus?.warnings?.length} aviso(s) de diagnóstico
+                {engineStatus?.warnings?.length} {t.diagnosticsWarnings}
               </span>
             </div>
           )}
@@ -261,7 +288,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {mode === "mock" && (
             <div className="hidden lg:flex items-start gap-1.5 mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] text-slate-400 leading-snug">
               <ShieldAlert className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
-              <span>Simulador activo. Ejecuta la app nativa para telemetría real.</span>
+              <span>{t.simulatorHint}</span>
             </div>
           )}
         </div>
