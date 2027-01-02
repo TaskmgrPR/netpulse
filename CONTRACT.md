@@ -212,6 +212,7 @@ export interface LanScanResult {
 | `add_shield_custom_domain` | `{ domain: string }` | `PolicyResult` | Valida (RFC 1123, rechaza sufijos públicos) y añade un dominio a la lista personalizada. |
 | `remove_shield_custom_domain` | `{ domain: string }` | `PolicyResult` | Normaliza y quita un dominio de la lista personalizada. |
 | `reload_shield_blocklists` | `{}` | `PolicyResult` | Recarga archivos `.txt`/`.list`/`.hosts` locales desde `blocklists/`. |
+| `restore_system_dns` | `{}` | `PolicyResult` | Botón de emergencia siempre disponible: apaga Shield, restaura respaldo DNS o fuerza reset DHCP limpio en todo adaptador en `127.0.0.1`/`::1` y limpia caché DNS. |
 | `reset_shield_stats` | `{}` | `ShieldStatus` | Reinicia los contadores y registro del Escudo Web. |
 | `test_shield_block` | `{}` | `PolicyResult` | Envía una consulta DNS real de prueba a `127.0.0.1:53`. |
 | `get_app_settings` | `{}` | `AppSettings` | Devuelve preferencias locales (`minimizeToTray`, `trayAvailable`). |

@@ -409,6 +409,18 @@ export class TelemetryBridge {
     };
   }
 
+  public async restoreSystemDns(): Promise<PolicyResult> {
+    if (this.liveModeActive && isTauriRuntime()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<PolicyResult>("restore_system_dns");
+    }
+    this.demoShield = { ...this.demoShield, enabled: false, activeListening: false, recoveryPending: false };
+    return {
+      success: true,
+      message: "Simulador: DNS del sistema restablecido a automático (DHCP).",
+    };
+  }
+
   public async testShieldBlock(): Promise<PolicyResult> {
     if (this.liveModeActive && isTauriRuntime()) {
       const { invoke } = await import("@tauri-apps/api/core");

@@ -81,7 +81,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <LumenVeinWordmark className="h-4 w-auto" />
             <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-              v0.7.0 · {t.tagline}
+              v0.7.1 · {t.tagline}
             </div>
           </div>
         </div>
@@ -239,7 +239,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div className="space-y-2.5 text-xs">
-              <InfoRow label={t.aboutVersion} value="v0.7.0 (Beta)" mono />
+              <InfoRow label={t.aboutVersion} value="v0.7.1 (Beta)" mono />
               <InfoRow label={t.aboutEngine} value={engineLabel} mono />
               <InfoRow label={t.aboutPrivacy} value={t.aboutPrivacyVal} />
               <InfoRow label={t.aboutLicense} value="MIT Open Source" mono />

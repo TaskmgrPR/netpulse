@@ -54,6 +54,7 @@ export const App: React.FC = () => {
   const [loadingOsRules, setLoadingOsRules] = useState<boolean>(false);
   const [shieldStatus, setShieldStatus] = useState<ShieldStatus | null>(null);
   const [togglingShield, setTogglingShield] = useState<boolean>(false);
+  const [restoringDns, setRestoringDns] = useState<boolean>(false);
   const [reloadingLists, setReloadingLists] = useState<boolean>(false);
   const [minimizeToTray, setMinimizeToTray] = useState<boolean>(false);
   const [trayAvailable, setTrayAvailable] = useState<boolean>(true);
@@ -260,6 +261,18 @@ export const App: React.FC = () => {
     if (st) setShieldStatus(st);
   };
 
+  const handleRestoreSystemDns = async () => {
+    setRestoringDns(true);
+    try {
+      const res = await bridgeRef.current?.restoreSystemDns();
+      if (res) showToast(res.message);
+      const st = await bridgeRef.current?.getShieldStatus();
+      if (st) setShieldStatus(st);
+    } finally {
+      setRestoringDns(false);
+    }
+  };
+
   const handleToggleMinimizeToTray = async () => {
     const next = !minimizeToTray;
     const saved = await bridgeRef.current?.setMinimizeToTray(next);
@@ -382,8 +395,10 @@ export const App: React.FC = () => {
                 <ShieldView
                   status={shieldStatus}
                   toggling={togglingShield}
+                  restoringDns={restoringDns}
                   reloadingLists={reloadingLists}
                   onToggleEnabled={(en) => void handleToggleShieldEnabled(en)}
+                  onRestoreSystemDns={() => void handleRestoreSystemDns()}
                   onUpdateCategories={(cats) => void handleUpdateShieldCategories(cats)}
                   onAddCustomDomain={handleAddShieldCustomDomain}
                   onRemoveCustomDomain={handleRemoveShieldCustomDomain}

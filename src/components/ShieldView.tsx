@@ -22,8 +22,10 @@ import { formatClockTime } from "../utils/format";
 interface ShieldViewProps {
   status: ShieldStatus | null;
   toggling: boolean;
+  restoringDns: boolean;
   reloadingLists: boolean;
   onToggleEnabled: (enabled: boolean) => void;
+  onRestoreSystemDns: () => void;
   onUpdateCategories: (categories: ShieldCategories) => void;
   onAddCustomDomain: (domain: string) => Promise<void>;
   onRemoveCustomDomain: (domain: string) => Promise<void>;
@@ -117,8 +119,10 @@ function categoryBadge(cat?: string): { label: string; cls: string } {
 export const ShieldView: React.FC<ShieldViewProps> = ({
   status,
   toggling,
+  restoringDns,
   reloadingLists,
   onToggleEnabled,
+  onRestoreSystemDns,
   onUpdateCategories,
   onAddCustomDomain,
   onRemoveCustomDomain,
@@ -178,11 +182,17 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
               </div>
             </div>
             <button
-              onClick={() => onToggleEnabled(false)}
-              disabled={toggling}
-              className="shrink-0 px-3.5 py-2 rounded-xl text-xs font-semibold bg-amber-500/25 hover:bg-amber-500/35 border border-amber-300/45 text-amber-100 cursor-pointer"
+              onClick={onRestoreSystemDns}
+              disabled={toggling || restoringDns}
+              className="shrink-0 px-3.5 py-2 rounded-xl text-xs font-semibold bg-amber-500/25 hover:bg-amber-500/35 border border-amber-300/45 text-amber-100 cursor-pointer disabled:opacity-50"
             >
-              Restaurar DNS
+              {restoringDns
+                ? isEn
+                  ? "Restoring..."
+                  : "Restaurando..."
+                : isEn
+                  ? "Restore DNS"
+                  : "Restaurar DNS"}
             </button>
           </div>
         )}
@@ -256,6 +266,25 @@ export const ShieldView: React.FC<ShieldViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              onClick={onRestoreSystemDns}
+              disabled={toggling || restoringDns}
+              title={
+                isEn
+                  ? "Emergency DNS reset: restores original or automatic DHCP DNS and clears cache (even after a forced crash)"
+                  : "Restauración de emergencia: devuelve tu DNS original o DHCP automático y vacía la caché (incluso tras un cierre brusco)"
+              }
+              className="px-3 py-2 rounded-xl text-xs font-medium bg-amber-500/12 border border-amber-400/35 hover:bg-amber-500/22 text-amber-200 flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${restoringDns ? "animate-spin" : ""}`} />
+              {restoringDns
+                ? isEn
+                  ? "Restoring..."
+                  : "Restaurando..."
+                : isEn
+                  ? "Restore DNS"
+                  : "Restaurar DNS"}
+            </button>
             <button
               onClick={onTestBlock}
               disabled={!status.enabled}

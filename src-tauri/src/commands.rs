@@ -468,6 +468,17 @@ pub async fn reload_shield_blocklists(
     Ok(res)
 }
 
+#[tauri::command]
+pub async fn restore_system_dns(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<PolicyResult, String> {
+    let res = state.shield.force_restore_system_dns().await;
+    let st = state.shield.status(Some(res.message.clone())).await;
+    let _ = app.emit("netpulse://shield-status", &st);
+    Ok(res)
+}
+
 // ============================================================================
 // v0.4.0 — System Tray & App Settings
 // ============================================================================

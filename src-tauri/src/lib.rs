@@ -359,6 +359,7 @@ pub fn run() {
             commands::reset_shield_stats,
             commands::test_shield_block,
             commands::reload_shield_blocklists,
+            commands::restore_system_dns,
             commands::get_app_settings,
             commands::set_minimize_to_tray,
         ])
