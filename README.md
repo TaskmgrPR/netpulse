@@ -63,6 +63,19 @@
 
 ---
 
+## Verified Windows Stress & Crash-Recovery Tests (`v0.7.1`)
+
+Live brute-force benchmarks run on **Windows x64 (Administrator · `LIVE · ETW`)** against local `127.0.0.1:53` using [`scripts/stress-test-shield.ps1`](./scripts/stress-test-shield.ps1) (full report in [`docs/WINDOWS_STRESS_TEST.md`](./docs/WINDOWS_STRESS_TEST.md)):
+
+| Test Scenario | Load | Throughput | Response Rate | Timeouts / `SERVFAIL` | Avg / P95 Latency |
+|---|---|---:|---:|---:|---|
+| **Mixed Burst** (`-Mode Mixed`) | 1,500 queries · 64 threads | **949.9 QPS** | **100%** (1,500/1,500) | `0` / `0` | `45.55 ms` / `177.35 ms` |
+| **Heavy Sinkhole Burst** (`-Mode BlockedOnly`) | 5,000 queries · 128 threads | **1,925.1 QPS** | **100%** (5,000/5,000) | `0` / `0` | `53.25 ms` / `187.12 ms` |
+| **Upstream Cache-Miss Flood** (`-Mode UpstreamFlood`) | 1,500 queries · 128 threads | **783.8 QPS** | **100%** (1,500/1,500) | `0` / `0` | `125.97 ms` / `243.92 ms` |
+| **Sudden Kill Recovery** (`taskkill /F /IM lumenvein.exe`) | Force-kill while Shield active | — | **PASS** | — | Browsing remained functional; relaunch + **Enable Shield** self-healed cleanly |
+
+---
+
 ## Local Development & Tests
 
 ### Requirements
@@ -95,6 +108,7 @@ cd src-tauri && cargo test --lib
 - [`CONTRACT.md`](./CONTRACT.md) — Shared IPC contract (`netpulse://snapshot`, `netpulse://alert`, Tauri commands)
 - [`CLAUDE.md`](./CLAUDE.md) — Native Rust backend guide (Windows + Linux)
 - [`TASKS.md`](./TASKS.md) — Roadmap & completed milestones
+- [`docs/WINDOWS_STRESS_TEST.md`](./docs/WINDOWS_STRESS_TEST.md) — Reproducible Windows DNS stress & crash-recovery report (`v0.7.1`)
 
 ---
 
