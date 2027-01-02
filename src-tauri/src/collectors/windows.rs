@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use windows::core::{Interface, BSTR, HRESULT, PWSTR};
+use windows::core::{Interface, BSTR, HRESULT, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
     VARIANT_TRUE,
@@ -37,7 +37,6 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, IO_COUNTERS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::Variant::VARIANT;
 
 use crate::collectors::oui;
 use crate::collectors::types::{
